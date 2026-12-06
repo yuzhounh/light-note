@@ -185,6 +185,22 @@ test('backup import invalidates the frontier without exporting or deleting user 
   assert.equal((await db.notes.get('n')).title, 'n')
 })
 
+test('an invalid note in a backup rolls back its notebook and note writes', async t => {
+  cloud(t, [note('n', 1000)])
+  await syncService.syncNow()
+  const existing = await db.notes.get('n')
+  const checkpoint = await db.settings.get(cursorKey('A', 'notes'))
+  const backup = {
+    notebooks: [{ id: 'imported', name: 'Imported notebook' }],
+    notes: [{ ...existing, title: 'Would overwrite existing note' }, { title: 'Missing ID' }],
+  }
+
+  await assert.rejects(importBackup({ text: async () => JSON.stringify(backup) }))
+  assert.equal(await db.notebooks.get('imported'), undefined)
+  assert.deepEqual(await db.notes.get('n'), existing)
+  assert.deepEqual(await db.settings.get(cursorKey('A', 'notes')), checkpoint)
+})
+
 test('switching the shared cache owner forces a new bootstrap and returning also rebuilds its frontier', async t => {
   const remote = cloud(t, [note('n', 1000)])
   await syncService.syncNow()

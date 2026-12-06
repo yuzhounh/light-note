@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { X, Download, Monitor, Upload, Trash2, Sun, Moon, Database, Globe, Sliders } from 'lucide-react'
 import { db } from '../../core/db/database'
+import { importBackup } from '../../core/db/backup'
 import { NotesRepository } from '../../core/db/notesRepository'
 import { APP_DISPLAY_VERSION } from '../../core/version'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
@@ -70,21 +71,15 @@ export function SettingsModal({
   // Import JSON backup
   async function handleImport(e) {
     const file = e.target.files?.[0]
+    e.target.value = ''
     if (!file) return
 
     try {
-      const text = await file.text()
-      const data = JSON.parse(text)
-      if (Array.isArray(data.notebooks) && Array.isArray(data.notes)) {
-        await db.notebooks.bulkPut(data.notebooks)
-        await db.notes.bulkPut(data.notes)
-        setMsg(`导入成功：${data.notebooks.length} 个笔记本，${data.notes.length} 篇笔记。`)
-        if (onDataImported) onDataImported()
-      } else {
-        setMsg('导入失败：无效的 LightNote 备份文件格式。')
-      }
+      const { notebooks, notes } = await importBackup(file)
+      setMsg(`导入成功：${notebooks} 个笔记本，${notes} 篇笔记。`)
+      onDataImported?.()
     } catch (err) {
-      setMsg('解析文件失败：' + err.message)
+      setMsg('导入失败：' + err.message)
     }
   }
 

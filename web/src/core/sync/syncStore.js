@@ -112,7 +112,7 @@ const BATCH_CHARS = 4_000_000
 
 /**
  * Uploads queued records, several per commit when `uploadBatch` is given. A failed batch is retried one
- * record at a time, so one bad record cannot hold back the others before it.
+ * record at a time. Keep failures queued and report the first one after attempting the other records.
  */
 export async function pushPendingChanges(upload, assertCurrent = () => {}, uploadBatch = null) {
   const items = await db.sync_outbox.toArray()
@@ -125,10 +125,19 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
     await queuedFor(item.entity_type, item.entity_id).and(queued => queued.id <= item.id).delete()
     assertCurrent()
   })
-  const uploadOne = async entry => {
-    await upload(entry.item.entity_type, entry.item.entity_id, entry.record)
+  let firstFailure
+  const rememberFailure = error => {
     assertCurrent()
-    await acknowledge(entry.item)
+    firstFailure ??= error
+  }
+  const uploadOne = async ({ item, record }) => {
+    try {
+      assertCurrent()
+      await upload(item.entity_type, item.entity_id, record)
+      await acknowledge(item)
+    } catch (error) {
+      rememberFailure(error)
+    }
   }
   let batch = [], chars = 0
   const flush = async () => {
@@ -148,7 +157,13 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
   }
   for (const item of latest.values()) {
     assertCurrent()
-    const record = await prepareUpload(item, assertCurrent)
+    let record
+    try {
+      record = await prepareUpload(item, assertCurrent)
+    } catch (error) {
+      rememberFailure(error)
+      continue
+    }
     assertCurrent()
     if (!record) continue
     if (!uploadBatch) { await uploadOne({ item, record }); continue }
@@ -157,4 +172,5 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
     batch.push({ item, record }); chars += size
   }
   await flush()
+  if (firstFailure) throw firstFailure
 }

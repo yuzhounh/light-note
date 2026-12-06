@@ -407,6 +407,27 @@ test('queued notes upload in one batch; a failed batch retries one by one and ke
     if (id === 'note-2') throw new Error('document too large')
     singles.push(id)
   }, () => {}, async () => { throw new Error('batch rejected') }), /document too large/)
-  assert.deepEqual(singles, ['note-1'])
-  assert.deepEqual((await db.sync_outbox.toArray()).map(item => item.entity_id).sort(), ['note-2', 'note-3'])
+  assert.deepEqual(singles, ['note-1', 'note-3'])
+  assert.deepEqual((await db.sync_outbox.toArray()).map(item => item.entity_id), ['note-2'])
+
+  const retried = []
+  await pushPendingChanges(async (_type, id) => { retried.push(id) })
+  assert.deepEqual(retried, ['note-2'])
+  assert.equal(await db.sync_outbox.count(), 0)
+})
+
+test('a failed individual upload and a missing record leave later changes uploadable', async () => {
+  await mergeRemoteNote(remoteNote({ id: 'rejected' }))
+  await save('rejected', 'Rejected update')
+  await db.sync_outbox.add({ entity_type: 'note', entity_id: 'missing', action: 'upsert' })
+  await mergeRemoteNote(remoteNote({ id: 'healthy' }))
+  await save('healthy', 'Healthy update')
+
+  const uploaded = []
+  await assert.rejects(pushPendingChanges(async (_type, id) => {
+    if (id === 'rejected') throw new Error('upload rejected')
+    uploaded.push(id)
+  }), /upload rejected/)
+  assert.deepEqual(uploaded, ['healthy'])
+  assert.deepEqual((await db.sync_outbox.toArray()).map(item => item.entity_id), ['rejected', 'missing'])
 })
