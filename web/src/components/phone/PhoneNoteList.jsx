@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react'
 import {
-  Menu, Check, Search, X, Plus, FileText, EllipsisVertical, FolderInput, Trash2, Undo2, History, Info,
+  Menu, Check, Search, X, Plus, FileText, EllipsisVertical, FolderInput, Trash2, Undo2, History, Info, Copy,
 } from 'lucide-react'
 import { countWords, formatInfoTime } from '../../core/noteInfo'
+import { syncStatusLabel } from '../../core/sync/syncStatus'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
 import { CompactMenu, PhoneDialog, PhoneIconButton, useToast, ICON_STROKE } from './phoneUi'
 import { PhoneNotePreview } from './PhoneNotePreview'
@@ -41,21 +42,24 @@ function Highlight({ text, query }) {
       : part)
 }
 
-function StatusLine({ selecting, selectedCount, syncStatus }) {
+function StatusLine({ selecting, selectedCount, syncStatus, onOpenIssues }) {
   if (selecting) return <div className="text-[11px] text-muted leading-[14px]">已选择 {selectedCount} 项</div>
   const status = syncStatus?.status
+  const text = syncStatusLabel(syncStatus)
   if (status === 'error') {
     return (
-      <button type="button" role="status" onClick={() => window.alert(`同步异常\n${syncStatus.error || '请检查网络后下拉重试'}`)}
-        className="block !min-h-0 !min-w-0 text-[11px] leading-[14px] text-rose-500 cursor-pointer">同步异常</button>
+      <button type="button" data-no-i18n="true" onClick={onOpenIssues}
+        className="block !min-h-0 !min-w-0 text-[11px] leading-[14px] text-rose-500 cursor-pointer">{text}</button>
     )
   }
-  const text = status === 'syncing' ? '正在同步' : status === 'synced' ? '已同步' : null
-  return text ? <div role="status" aria-live="polite" className="text-[11px] text-muted leading-[14px]">{text}</div> : null
+  return text ? <div role="status" data-no-i18n="true" className="text-[11px] text-muted leading-[14px]">{text}</div> : null
 }
 
 export function PhoneNoteList({
   notes,
+  hasMore,
+  onLoadMore,
+  getAllIds,
   notebooks = [],
   currentNotebookId = null,
   currentNotebookName,
@@ -66,6 +70,8 @@ export function PhoneNoteList({
   onCreateNote,
   onOpenMenu,
   syncStatus,
+  onOpenSyncIssues,
+  onCopyToAccount,
   onSync,
   sort = { by: 'created', descending: true },
   density = 'comfortable',
@@ -80,8 +86,8 @@ export function PhoneNoteList({
   const isTrash = currentView === 'trash'
   const style = DENSITY[density] || DENSITY.comfortable
   const [collapsed, setCollapsed] = useState(false)
-  const [visibleCount, setVisibleCount] = useState(25)
   const [selected, setSelected] = useState(() => new Set())
+  const [allSelected, setAllSelected] = useState(false)
   const [selecting, setSelecting] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
   const [dialog, setDialog] = useState(null) // 'move' | 'trash' | 'purge' | 'empty' | 'info'
@@ -93,13 +99,15 @@ export function PhoneNoteList({
   const pressTimerRef = useRef(null)
   const pressStartRef = useRef({ x: 0, y: 0 })
   const longPressedRef = useRef(false)
+  const selectionRequest = useRef(0)
 
   const selectedNotes = notes.filter(note => selected.has(note.id))
-  const allSelected = notes.length > 0 && selectedNotes.length === notes.length
 
   function exitSelection() {
+    selectionRequest.current++
     setSelecting(false)
     setSelected(new Set())
+    setAllSelected(false)
     setMoreOpen(false)
     setDialog(null)
   }
@@ -113,18 +121,8 @@ export function PhoneNoteList({
     }
   }, [isViewActive])
 
-  // 列表刷新后丢弃已不存在的选中项
   useEffect(() => {
-    if (!selecting) return
-    setSelected(prev => {
-      const ids = new Set(notes.map(note => note.id))
-      const next = new Set([...prev].filter(id => ids.has(id)))
-      return next.size === prev.size ? prev : next
-    })
-  }, [notes])
-
-  useEffect(() => {
-    setVisibleCount(25)
+    exitSelection()
     setCollapsed(false)
     if (scrollRef.current) scrollRef.current.scrollTop = 0
   }, [searchQuery, currentNotebookId, currentView, sort.by, sort.descending])
@@ -132,16 +130,30 @@ export function PhoneNoteList({
   useEffect(() => () => clearTimeout(pressTimerRef.current), [])
 
   function toggle(id) {
+    selectionRequest.current++
     const next = new Set(selected)
     if (next.has(id)) next.delete(id)
     else next.add(id)
     setSelected(next)
+    setAllSelected(false)
     setSelecting(next.size > 0)
   }
 
-  function toggleAll() {
-    setSelected(allSelected ? new Set() : new Set(notes.map(note => note.id)))
-    setSelecting(!allSelected)
+  async function toggleAll() {
+    if (allSelected) {
+      exitSelection()
+      return
+    }
+    const request = ++selectionRequest.current
+    try {
+      const ids = await getAllIds()
+      if (request !== selectionRequest.current || !ids.length) return
+      setSelected(new Set(ids))
+      setAllSelected(true)
+      setSelecting(true)
+    } catch {
+      showToast('无法全选笔记')
+    }
   }
 
   function startPress(note, x, y) {
@@ -179,9 +191,7 @@ export function PhoneNoteList({
   function handleScroll(event) {
     const el = event.currentTarget
     const top = el.scrollTop
-    if (top + el.clientHeight >= el.scrollHeight - 160 && visibleCount < notes.length) {
-      setVisibleCount(count => Math.min(count + 20, notes.length))
-    }
+    if (hasMore && top + el.clientHeight >= el.scrollHeight - 160) onLoadMore?.()
     const delta = top - lastTopRef.current
     if (top <= 0) setCollapsed(false)
     else if (Math.abs(delta) > 8) {
@@ -222,22 +232,32 @@ export function PhoneNoteList({
       .finally(() => { pullSyncingRef.current = false })
   }
 
-  const ids = selectedNotes.map(note => note.id)
+  const ids = [...selected]
   const count = ids.length
   const single = count === 1 ? selectedNotes[0] : null
 
   async function run(action, message) {
-    const done = ids.length
-    exitSelection()
-    await action(ids)
-    showToast(`${message} ${done} 篇笔记`)
+    const request = ++selectionRequest.current
+    try {
+      const inScope = new Set(await getAllIds())
+      if (request !== selectionRequest.current) return
+      const targets = ids.filter(id => inScope.has(id))
+      if (targets.length) {
+        await action(targets)
+        showToast(`${message} ${targets.length} 篇笔记`)
+      }
+      exitSelection()
+    } catch (error) {
+      showToast('操作未完成，请重试')
+      console.warn('Batch note action failed:', error)
+    }
   }
 
   const notebookName = id => notebooks.find(nb => nb.id === id)?.name || '未归类'
   const title = searchQuery ? '搜索结果' : isTrash ? '回收站' : (currentNotebookName || '全部笔记')
-  const visibleNotes = notes.slice(0, visibleCount)
+  const visibleNotes = notes
   const isSingleNotebook = Boolean(currentNotebookId) || (
-    notes.length > 0 && notes.every(note => (note.notebook_id || null) === (notes[0].notebook_id || null)))
+    !hasMore && notes.length > 0 && notes.every(note => (note.notebook_id || null) === (notes[0].notebook_id || null)))
 
   const actions = isTrash
     ? [
@@ -255,8 +275,10 @@ export function PhoneNoteList({
       { label: '历史版本', icon: <History size={20} strokeWidth={ICON_STROKE} />, hidden: !single || !onOpenHistory,
         onClick: () => { const note = single; exitSelection(); onOpenHistory(note) } },
       { label: '笔记信息', icon: <Info size={20} strokeWidth={ICON_STROKE} />, hidden: !single, onClick: () => setDialog('info') },
+      { label: '复制到账号笔记', icon: <Copy size={20} strokeWidth={ICON_STROKE} />, hidden: !count || !onCopyToAccount,
+        onClick: () => { exitSelection(); onCopyToAccount(ids) } },
     ]
-  const hasMore = moreItems.some(item => !item.hidden)
+  const hasMoreActions = moreItems.some(item => !item.hidden)
 
   return (
     <div className="phone-list relative flex flex-col h-full w-full select-none">
@@ -269,11 +291,11 @@ export function PhoneNoteList({
             className="font-bold truncate text-ink leading-6"
             style={{ fontSize: collapsed ? 16 : 18 }}
           >
-            {title}
+            <span data-no-i18n={!searchQuery && !isTrash && currentNotebookId ? 'true' : undefined}>{title}</span>
             {!selecting && <span className="font-normal text-muted"> · {notes.length}</span>}
           </h1>
           <div className="overflow-hidden" style={{ maxHeight: collapsed ? 0 : 16, opacity: collapsed ? 0 : 1, transition: 'max-height 180ms ease, opacity 180ms ease' }}>
-            <StatusLine selecting={selecting} selectedCount={count} syncStatus={syncStatus} />
+            <StatusLine selecting={selecting} selectedCount={count} syncStatus={syncStatus} onOpenIssues={onOpenSyncIssues} />
           </div>
         </div>
         {selecting ? (
@@ -354,13 +376,14 @@ export function PhoneNoteList({
                     )}
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center justify-between gap-2">
-                        <h4 className="min-w-0 flex-1 text-[15px] font-semibold text-ink truncate">
+                         <h4 data-no-i18n={note.title ? 'true' : undefined} className="min-w-0 flex-1 text-[15px] font-semibold text-ink truncate">
                           <Highlight text={note.title || '无标题'} query={searchQuery} />
                         </h4>
                         <span className="shrink-0 text-[11px] text-muted">{formatDate(sort.by === 'updated' ? note.updated_at : (note.created_at || note.updated_at))}</span>
                       </div>
                       <PhoneNotePreview
                         text={previewText(note.body_text)}
+                        hasUserText={Boolean(note.body_text)}
                         tag={!isSingleNotebook ? notebookName(note.notebook_id) : null}
                         renderText={text => <Highlight text={text} query={searchQuery} />}
                       />
@@ -371,7 +394,11 @@ export function PhoneNoteList({
                   </div>
                 )
               })}
-              {visibleCount < notes.length && <div className="h-6" />}
+              {hasMore && (
+                <button type="button" onClick={onLoadMore} className="phone-pressable min-h-12 w-full text-sm text-muted">
+                  加载更多笔记
+                </button>
+              )}
             </>
           )}
         </div>
@@ -407,7 +434,7 @@ export function PhoneNoteList({
             <X size={22} strokeWidth={ICON_STROKE} />
             <span className="text-[11px]">取消</span>
           </button>
-          {hasMore && (
+          {hasMoreActions && (
             <button type="button" aria-label="更多" onClick={() => setMoreOpen(true)}
               className="phone-pressable flex-1 h-14 rounded-2xl flex flex-col items-center justify-center gap-0.5 text-ink cursor-pointer">
               <EllipsisVertical size={22} strokeWidth={ICON_STROKE} />
@@ -429,7 +456,7 @@ export function PhoneNoteList({
             <button key={nb.id} type="button" onClick={() => run(selectedIds => onMoveNotes(selectedIds, nb.id), '已移动')}
               className="phone-pressable w-full min-h-12 px-4 rounded-2xl flex items-center gap-3 text-left cursor-pointer">
               <FolderInput size={20} strokeWidth={ICON_STROKE} className="text-muted shrink-0" />
-              <span className="flex-1 truncate">{nb.name}</span>
+              <span data-no-i18n="true" className="flex-1 truncate">{nb.name}</span>
             </button>
           ))}
         </PhoneDialog>
@@ -462,7 +489,7 @@ export function PhoneNoteList({
       {dialog === 'info' && single && (
         <PhoneDialog title="笔记信息" onClose={() => setDialog(null)} actions={[{ label: '好', primary: true, onClick: () => setDialog(null) }]}>
           <div className="px-4 pb-2 space-y-1 text-muted">
-            <div>字数统计：{countWords(single.body_text)}</div>
+            <div>字数统计：{single.word_count ?? countWords(single.body_text)}</div>
             <div>创建于 {formatInfoTime(single.created_at || single.updated_at)}</div>
             <div>编辑于 {formatInfoTime(single.updated_at)}</div>
           </div>

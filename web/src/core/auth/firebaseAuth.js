@@ -86,6 +86,7 @@ export function subscribeAuth(callback) {
     return onAuthStateChanged(auth, callback)
   } catch (err) {
     console.error('Firebase Auth subscription failed:', err)
+    callback(null)
     return () => {}
   }
 }

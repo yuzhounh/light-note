@@ -1,4 +1,4 @@
-import React, { useEffect, useState, useRef, useImperativeHandle, forwardRef } from 'react'
+import React, { createContext, useContext, useEffect, useState, useRef, useImperativeHandle, forwardRef } from 'react'
 import { useEditor, EditorContent, NodeViewWrapper, ReactNodeViewRenderer } from '@tiptap/react'
 import StarterKit from '@tiptap/starter-kit'
 import Image from '@tiptap/extension-image'
@@ -270,8 +270,11 @@ export const MathNode = Node.create({
   }
 })
 
+const StoredAttachment = createContext(null)
+
 // 4. Resizable Image View Component with Quick Presets, Drag Handle and Lightbox
 function ResizableImageComponent({ node, updateAttributes, selected, deleteNode }) {
+  const resolveStoredAttachment = useContext(StoredAttachment)
   const [resolvedSrc, setResolvedSrc] = useState(() => node.attrs.src?.startsWith('https://lightnote.attachments/') ? '' : (node.attrs.src || ''))
   const [imageStatus, setImageStatus] = useState('loading')
   const retryImageRef = useRef(() => {})
@@ -290,16 +293,32 @@ function ResizableImageComponent({ node, updateAttributes, selected, deleteNode 
   useEffect(() => {
     let active = true
     let unsubscribe = () => {}
+    let storedUrl
+    let resolving = false
     setImageStatus('loading')
     if (node.attrs.src && node.attrs.src.startsWith('https://lightnote.attachments/')) {
       setResolvedSrc('')
-      const resolve = () => syncService.resolveImageUrl(node.attrs.src).then(resolved => {
-        if (!active) return
-        if (resolved && resolved !== node.attrs.src) setResolvedSrc(resolved)
-        else setImageStatus('error')
-      }).catch(() => {
-        if (active) setImageStatus('error')
-      })
+      const resolve = async () => {
+        if (resolving || storedUrl) return
+        resolving = true
+        try {
+          const blob = await resolveStoredAttachment?.(node.attrs.src)
+          if (!active) return
+          if (blob) {
+            storedUrl = URL.createObjectURL(blob)
+            setResolvedSrc(storedUrl)
+          } else {
+            const resolved = await syncService.resolveImageUrl(node.attrs.src)
+            if (!active) return
+            if (resolved && resolved !== node.attrs.src) setResolvedSrc(resolved)
+            else setImageStatus('error')
+          }
+        } catch {
+          if (active) setImageStatus('error')
+        } finally {
+          resolving = false
+        }
+      }
       retryImageRef.current = () => { setImageStatus('loading'); resolve() }
       resolve()
       // Cached notes can open before sign-in and attachment metadata finish loading.
@@ -317,8 +336,9 @@ function ResizableImageComponent({ node, updateAttributes, selected, deleteNode 
     return () => {
       active = false
       unsubscribe()
+      if (storedUrl) URL.revokeObjectURL(storedUrl)
     }
-  }, [node.attrs.src])
+  }, [node.attrs.src, resolveStoredAttachment])
 
   const handleResizeStart = (e) => {
     e.preventDefault()
@@ -510,7 +530,7 @@ const FONT_FAMILIES = [
 const FONT_SIZES = ['11', '12', '13', '14', '15', '16', '18', '20', '24']
 
 export const LightEditor = forwardRef(function LightEditor(
-  { title, onUpdateTitle, content, onChange, isMobile = false, autoFocus = false, onFocused },
+  { title, onUpdateTitle, content, onChange, isMobile = false, autoFocus = false, onFocused, resolveStoredAttachment },
   ref
 ) {
   const [selectedFont, setSelectedFont] = useState('微软雅黑')
@@ -1096,7 +1116,9 @@ export const LightEditor = forwardRef(function LightEditor(
           }}
           className="note-title w-full text-[15px] font-bold bg-transparent outline-none text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-300 dark:placeholder:text-zinc-700 mb-3 tracking-tight shrink-0 cursor-text"
         />
-        <EditorContent editor={editor} className="tiptap-editor-wrapper flex-1 flex flex-col cursor-text" />
+        <StoredAttachment.Provider value={resolveStoredAttachment}>
+          <EditorContent editor={editor} className="tiptap-editor-wrapper flex-1 flex flex-col cursor-text" />
+        </StoredAttachment.Provider>
         {tableBar && (
           <div
             className="table-bar"

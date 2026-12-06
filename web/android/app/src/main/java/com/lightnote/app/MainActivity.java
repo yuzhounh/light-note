@@ -16,6 +16,7 @@ public class MainActivity extends BridgeActivity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         registerPlugin(NativeGoogleAuthPlugin.class);
+        registerPlugin(BackupFilesPlugin.class);
         super.onCreate(savedInstanceState);
         getBridge().getWebView().getSettings().setTextZoom(
             Math.round(100 * getResources().getConfiguration().fontScale));

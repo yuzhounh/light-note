@@ -1,8 +1,9 @@
 import Dexie from 'dexie'
-import { db, DEFAULT_NOTEBOOK_ID } from './database.js'
+import { db as localDatabase, DEFAULT_NOTEBOOK_ID } from './database.js'
 import { syncService } from '../sync/syncService.js'
 import { queueOutbox, purgedNote } from '../sync/syncStore.js'
-import { noteDrafts } from '../sync/noteDrafts.js'
+import { draftsFor } from '../sync/noteDrafts.js'
+import { getAllNoteIds, getNotePage } from './notePages.js'
 
 export function getFormattedLocalTimestamp() {
   const now = new Date()
@@ -20,8 +21,9 @@ const THINNING_AGE_MS = 48 * 60 * 60 * 1000
 const MAX_VERSIONS = 50
 const lastSnapshotAt = new Map()
 
-async function snapshotBeforeChange(note, nextUpdatedAt, force) {
-  const last = lastSnapshotAt.get(note.id)
+async function snapshotBeforeChange(db, note, nextUpdatedAt, force) {
+  const key = JSON.stringify([db.name, note.id])
+  const last = lastSnapshotAt.get(key)
   if (!force && last !== undefined && Date.parse(nextUpdatedAt) - last < SNAPSHOT_INTERVAL_MS) return
   await db.note_versions.add({
     id: crypto.randomUUID(),
@@ -33,18 +35,18 @@ async function snapshotBeforeChange(note, nextUpdatedAt, force) {
     body_json: note.body_json,
     created_at: note.updated_at || nextUpdatedAt,
   })
-  lastSnapshotAt.set(note.id, Date.parse(nextUpdatedAt))
-  await trimVersions(note.id)
+  lastSnapshotAt.set(key, Date.parse(nextUpdatedAt))
+  await trimVersions(db, note.id)
 }
 
-async function trimVersions(noteId) {
+async function trimVersions(db, noteId) {
   const all = (await db.note_versions.where('note_id').equals(noteId).toArray())
     .sort((a, b) => b.created_at.localeCompare(a.created_at))
   const cutoff = new Date(Date.now() - THINNING_AGE_MS).toISOString()
   const seenDays = new Set()
   const keep = []
   for (const version of all) {
-    if (version.created_at >= cutoff) {
+    if (version.is_conflict || version.created_at >= cutoff) {
       keep.push(version)
       continue
     }
@@ -53,230 +55,260 @@ async function trimVersions(noteId) {
     seenDays.add(day)
     keep.push(version)
   }
-  const keepIds = new Set(keep.slice(0, MAX_VERSIONS).map(version => version.id))
+  const conflicts = keep.filter(version => version.is_conflict)
+  const ordinary = keep.filter(version => !version.is_conflict).slice(0, Math.max(0, MAX_VERSIONS - conflicts.length))
+  const keepIds = new Set([...conflicts, ...ordinary].map(version => version.id))
   const removeIds = all.filter(version => !keepIds.has(version.id)).map(version => version.id)
   if (removeIds.length) await db.note_versions.bulkDelete(removeIds)
 }
 
-export const NotesRepository = {
-  // --- Notebooks ---
-  async getNotebookCounts() {
-    const counts = new Map()
-    // Index keys only: autosave re-runs this live query, and it must not read every note body.
-    const keys = await db.notes.where('[is_deleted+notebook_id]')
-      .between([0, Dexie.minKey], [0, Dexie.maxKey]).keys()
-    for (const [, notebookId] of keys) {
-      if (notebookId) counts.set(notebookId, (counts.get(notebookId) || 0) + 1)
-    }
-    return counts
-  },
-
-  async getAllNotebooks() {
-    return await db.notebooks
-      .filter(nb => !nb.deleted_at)
-      .sortBy('sort_order')
-  },
-
-  async createNotebook(name) {
-    const trimmed = name.trim()
-    if (!trimmed) return null
-
-    // Check if notebook with same name already exists
-    const existing = await db.notebooks
-      .filter(nb => !nb.deleted_at && (nb.name || '').trim().toLowerCase() === trimmed.toLowerCase())
-      .first()
-    if (existing) {
-      return existing
-    }
-
-    const now = new Date().toISOString()
-    const id = crypto.randomUUID()
-    const count = await db.notebooks.count()
-    const notebook = {
-      id,
-      name: trimmed,
-      group_id: null,
-      sort_order: count + 1,
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-    }
-    await db.transaction('rw', db.notebooks, db.sync_outbox, async () => {
-      await db.notebooks.add(notebook)
-      await queueOutbox('notebook', id)
-    })
-    syncService.notifyOutboxChanged()
-    return notebook
-  },
-
-  async updateNotebook(id, changes) {
-    const now = new Date().toISOString()
-    await db.transaction('rw', db.notebooks, db.sync_outbox, async () => {
-      if (await db.notebooks.update(id, { ...changes, updated_at: now })) {
-        await queueOutbox('notebook', id)
+export function createNotesRepository(db = localDatabase) {
+  return {
+    // --- Notebooks ---
+    async getNotebookCounts() {
+      const counts = new Map()
+      // Index keys only: autosave re-runs this live query, and it must not read every note body.
+      const keys = await db.notes.where('[is_deleted+notebook_id]')
+        .between([0, Dexie.minKey], [0, Dexie.maxKey]).keys()
+      for (const [, notebookId] of keys) {
+        if (notebookId) counts.set(notebookId, (counts.get(notebookId) || 0) + 1)
       }
-    })
-    syncService.notifyOutboxChanged()
-  },
+      return counts
+    },
 
-  async deleteNotebook(id) {
-    await this.updateNotebook(id, { deleted_at: new Date().toISOString() })
-  },
+    async getAllNotebooks() {
+      return await db.notebooks
+        .filter(nb => !nb.deleted_at)
+        .sortBy('sort_order')
+    },
 
-  // --- Notes ---
-  async getNotes({ notebookId = null, view = 'all', searchQuery = '', sortBy = 'created', descending = true } = {}) {
-    let query = db.notes
+    async createNotebook(name) {
+      const trimmed = name.trim()
+      if (!trimmed) return null
 
-    if (view === 'trash') {
-      let notes = await query.filter(n => !!n.is_deleted && !n.purged_at).toArray()
-      return notes.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
-    }
-
-    // A notebook view reads only that notebook's notes through its index.
-    if (notebookId) query = query.where('notebook_id').equals(notebookId)
-    let notes = await query.filter(n => !n.is_deleted && !n.purged_at).toArray()
-
-    if (searchQuery.trim()) {
-      const q = searchQuery.toLowerCase().trim()
-      notes = notes.filter(n => 
-        (n.title && n.title.toLowerCase().includes(q)) ||
-        (n.body_text && n.body_text.toLowerCase().includes(q))
-      )
-    }
-
-    // Sort: by created_at or updated_at, descending (newest first) by default
-    const field = sortBy === 'updated' ? 'updated_at' : 'created_at'
-    const direction = descending ? -1 : 1
-    return notes.sort((a, b) => {
-      const diff = new Date(a[field] || a.updated_at) - new Date(b[field] || b.updated_at)
-      return diff !== 0 ? diff * direction : String(a.id).localeCompare(String(b.id)) * direction
-    })
-  },
-
-  async getNoteById(id) {
-    const note = await db.notes.get(id)
-    return note?.purged_at ? undefined : note
-  },
-
-  async createNote({ notebookId, title = '', bodyHtml = '<p></p>', bodyText = '',
-    bodyJson = '{"type":"doc","content":[{"type":"paragraph"}]}' }) {
-    const cleanTitle = title.trim() || '无标题笔记'
-    const now = new Date().toISOString()
-    const id = crypto.randomUUID()
-
-    let targetNotebookId = notebookId
-    if (!targetNotebookId) {
-      const firstNb = await db.notebooks.filter(nb => !nb.deleted_at).first()
-      targetNotebookId = firstNb ? firstNb.id : DEFAULT_NOTEBOOK_ID
-    }
-
-    const note = {
-      id,
-      notebook_id: targetNotebookId,
-      title: cleanTitle,
-      body_html: bodyHtml,
-      body_text: bodyText,
-      body_json: bodyJson,
-      tags: [],
-      version: 1,
-      purged_at: null,
-      is_pinned: 0,
-      is_deleted: 0,
-      sort_order: 1,
-      created_at: now,
-      updated_at: now,
-      deleted_at: null,
-    }
-    await db.transaction('rw', db.notes, db.sync_outbox, async () => {
-      await db.notes.add(note)
-      await queueOutbox('note', id)
-    })
-    syncService.notifyOutboxChanged()
-    return note
-  },
-
-  async saveNote(id, { title, bodyHtml, bodyText, bodyJson }) {
-    const cleanTitle = title.trim() || '无标题笔记'
-    await this._updateNote(id, {
-      title: cleanTitle,
-      body_html: bodyHtml,
-      body_text: bodyText,
-      ...(bodyJson !== undefined ? { body_json: bodyJson } : {}),
-    })
-  },
-
-  async _updateNote(id, changes, { forceSnapshot = false } = {}) {
-    await db.transaction('rw', db.notes, db.sync_outbox, db.note_versions, async () => {
-      const note = await db.notes.get(id)
-      if (!note || note.purged_at) return
-      const applied = typeof changes === 'function' ? changes(note) : changes
-      const updatedAt = new Date().toISOString()
-      if (VERSIONED_FIELDS.some(field => field in applied && applied[field] !== note[field])) {
-        await snapshotBeforeChange(note, updatedAt, forceSnapshot)
+      // Check if notebook with same name already exists
+      const existing = await db.notebooks
+        .filter(nb => !nb.deleted_at && (nb.name || '').trim().toLowerCase() === trimmed.toLowerCase())
+        .first()
+      if (existing) {
+        return existing
       }
-      await db.notes.update(id, {
-        ...applied,
-        updated_at: updatedAt, version: (note.version || 1) + 1,
+
+      const now = new Date().toISOString()
+      const id = crypto.randomUUID()
+      const count = await db.notebooks.count()
+      const notebook = {
+        id,
+        name: trimmed,
+        group_id: null,
+        sort_order: count + 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      }
+      await db.transaction('rw', db.notebooks, db.sync_outbox, async () => {
+        await db.notebooks.add(notebook)
+        await queueOutbox('notebook', id, 'upsert', db)
       })
-      await queueOutbox('note', id)
-    })
-    syncService.notifyOutboxChanged()
-  },
+      syncService.notifyOutboxChanged(undefined, db)
+      return notebook
+    },
 
-  // --- 历史版本 ---
-  async getNoteVersions(noteId) {
-    const versions = await db.note_versions.where('note_id').equals(noteId).toArray()
-    return versions.sort((a, b) => b.created_at.localeCompare(a.created_at))
-  },
+    async updateNotebook(id, changes) {
+      const now = new Date().toISOString()
+      await db.transaction('rw', db.notebooks, db.sync_outbox, async () => {
+        if (await db.notebooks.update(id, { ...changes, updated_at: now })) {
+          await queueOutbox('notebook', id, 'upsert', db)
+        }
+      })
+      syncService.notifyOutboxChanged(undefined, db)
+    },
 
-  async restoreNoteVersion(noteId, versionId) {
-    const version = await db.note_versions.get(versionId)
-    if (!version || version.note_id !== noteId) return undefined
-    // 恢复前一定保存当前内容，避免丢失尚未形成版本的最新修改
-    await this._updateNote(noteId, {
-      title: version.title,
-      body_html: version.body_html,
-      body_text: version.body_text,
-      body_json: version.body_json,
-    }, { forceSnapshot: true })
-    return db.notes.get(noteId)
-  },
+    async deleteNotebook(id) {
+      await this.updateNotebook(id, { deleted_at: new Date().toISOString() })
+    },
 
-  async softDeleteNote(id) {
-    const now = new Date().toISOString()
-    await this._updateNote(id, { is_deleted: 1, deleted_at: now })
-  },
+    // --- Notes ---
+    getNotePage(options, cursor, limit) { return getNotePage(db, options, cursor, limit) },
+    getAllNoteIds(options) { return getAllNoteIds(db, options) },
 
-  async moveNote(id, notebookId) {
-    await this._updateNote(id, { notebook_id: notebookId || null })
-  },
+    async getNotes({ notebookId = null, view = 'all', searchQuery = '', sortBy = 'created', descending = true } = {}) {
+      let query = db.notes
 
-  async restoreNote(id) {
-    await this._updateNote(id, { is_deleted: 0, deleted_at: null })
-  },
+      if (view === 'trash') {
+        let notes = await query.filter(n => !!n.is_deleted && !n.purged_at).toArray()
+        return notes.sort((a, b) => new Date(b.updated_at) - new Date(a.updated_at))
+      }
 
-  async permanentDeleteNote(id) {
-    noteDrafts.discard(id)
-    await db.transaction('rw', db.notes, db.note_tags, db.sync_outbox, db.note_versions, async () => {
+      // A notebook view reads only that notebook's notes through its index.
+      if (notebookId) query = query.where('notebook_id').equals(notebookId)
+      let notes = await query.filter(n => !n.is_deleted && !n.purged_at).toArray()
+
+      if (searchQuery.trim()) {
+        const q = searchQuery.toLowerCase().trim()
+        notes = notes.filter(n =>
+          (n.title && n.title.toLowerCase().includes(q)) ||
+          (n.body_text && n.body_text.toLowerCase().includes(q))
+        )
+      }
+
+      // Sort: by created_at or updated_at, descending (newest first) by default
+      const field = sortBy === 'updated' ? 'updated_at' : 'created_at'
+      const direction = descending ? -1 : 1
+      return notes.sort((a, b) => {
+        const diff = new Date(a[field] || a.updated_at) - new Date(b[field] || b.updated_at)
+        return diff !== 0 ? diff * direction : String(a.id).localeCompare(String(b.id)) * direction
+      })
+    },
+
+    async getNoteById(id) {
       const note = await db.notes.get(id)
-      if (!note || note.purged_at) return
-      await db.notes.put(purgedNote(id, new Date().toISOString(), note))
-      await db.note_tags.where('note_id').equals(id).delete()
-      await db.note_versions.where('note_id').equals(id).delete()
-      await queueOutbox('note', id)
-    })
-    noteDrafts.notify()
-    syncService.notifyOutboxChanged()
-  },
+      return note?.purged_at ? undefined : note
+    },
 
-  async emptyTrash() {
-    const notes = await this.getNotes({ view: 'trash' })
-    for (const note of notes) await this.permanentDeleteNote(note.id)
-  },
+    async createNote({ notebookId, title = '', bodyHtml = '<p></p>', bodyText = '',
+      bodyJson = '{"type":"doc","content":[{"type":"paragraph"}]}' }) {
+      const cleanTitle = title.trim() || '无标题笔记'
+      const now = new Date().toISOString()
+      const id = crypto.randomUUID()
 
-  // --- Outbox Sync Queue ---
-  async queueOutbox(entityType, entityId, action) {
-    await db.transaction('rw', db.sync_outbox, () => queueOutbox(entityType, entityId, action))
-    syncService.notifyOutboxChanged()
+      let targetNotebookId = notebookId
+      if (!targetNotebookId) {
+        const firstNb = await db.notebooks.filter(nb => !nb.deleted_at).first()
+        targetNotebookId = firstNb ? firstNb.id : DEFAULT_NOTEBOOK_ID
+      }
+
+      const note = {
+        id,
+        notebook_id: targetNotebookId,
+        title: cleanTitle,
+        body_html: bodyHtml,
+        body_text: bodyText,
+        body_json: bodyJson,
+        tags: [],
+        version: 1,
+        purged_at: null,
+        is_pinned: 0,
+        is_deleted: 0,
+        sort_order: 1,
+        created_at: now,
+        updated_at: now,
+        deleted_at: null,
+      }
+      await db.transaction('rw', db.notes, db.sync_outbox, async () => {
+        await db.notes.add(note)
+        await queueOutbox('note', id, 'upsert', db)
+      })
+      syncService.notifyOutboxChanged(undefined, db)
+      return note
+    },
+
+    async saveNote(id, { title, bodyHtml, bodyText, bodyJson }) {
+      const cleanTitle = title.trim() || '无标题笔记'
+      await this._updateNote(id, {
+        title: cleanTitle,
+        body_html: bodyHtml,
+        body_text: bodyText,
+        ...(bodyJson !== undefined ? { body_json: bodyJson } : {}),
+      })
+    },
+
+    async recoverDraft(draft) {
+      const fields = Object.fromEntries(VERSIONED_FIELDS.filter(key => draft[key] !== undefined).map(key => [key, draft[key]]))
+      await db.transaction('rw', db.notes, db.note_versions, db.sync_outbox, db.editor_drafts, async () => {
+        if ((await db.editor_drafts.get(draft.id))?.token !== draft.token) return
+        const note = await db.notes.get(draft.id)
+        if (!note || note.is_deleted || note.purged_at) return
+        if (!Object.entries(fields).some(([key, value]) => note[key] !== value)) return
+        if (note.updated_at !== draft.base_updated_at && Date.parse(note.updated_at) > draft.captured_at) {
+          await db.note_versions.put({
+            ...fields, id: `draft:${draft.token}`, note_id: draft.id, version: note.version,
+            created_at: new Date(draft.captured_at).toISOString(), is_conflict: true, source: 'draft',
+          })
+          return
+        }
+        await this._updateNote(draft.id, fields)
+      })
+    },
+
+    async _updateNote(id, changes, { forceSnapshot = false } = {}) {
+      await db.transaction('rw', db.notes, db.sync_outbox, db.note_versions, async () => {
+        const note = await db.notes.get(id)
+        if (!note || note.purged_at) return
+        const applied = typeof changes === 'function' ? changes(note) : changes
+        if (!forceSnapshot && Object.entries(applied).every(([key, value]) => note[key] === value)) return
+        const updatedAt = new Date().toISOString()
+        if (VERSIONED_FIELDS.some(field => field in applied && applied[field] !== note[field])) {
+          await snapshotBeforeChange(db, note, updatedAt, forceSnapshot)
+        }
+        await db.notes.update(id, {
+          ...applied,
+          updated_at: updatedAt, version: (note.version || 1) + 1,
+        })
+        await queueOutbox('note', id, 'upsert', db)
+      })
+      syncService.notifyOutboxChanged(undefined, db)
+    },
+
+    // --- 历史版本 ---
+    async getNoteVersions(noteId) {
+      const versions = await db.note_versions.where('note_id').equals(noteId).toArray()
+      return versions.sort((a, b) => b.created_at.localeCompare(a.created_at))
+    },
+
+    async restoreNoteVersion(noteId, versionId) {
+      const version = await db.note_versions.get(versionId)
+      if (!version || version.note_id !== noteId) return undefined
+      // 恢复前一定保存当前内容，避免丢失尚未形成版本的最新修改
+      await this._updateNote(noteId, {
+        title: version.title,
+        body_html: version.body_html,
+        body_text: version.body_text,
+        body_json: version.body_json,
+      }, { forceSnapshot: true })
+      return db.notes.get(noteId)
+    },
+
+    async softDeleteNote(id) {
+      const now = new Date().toISOString()
+      await this._updateNote(id, { is_deleted: 1, deleted_at: now })
+    },
+
+    async moveNote(id, notebookId) {
+      await this._updateNote(id, { notebook_id: notebookId || null })
+    },
+
+    async restoreNote(id) {
+      await this._updateNote(id, { is_deleted: 0, deleted_at: null })
+    },
+
+    async permanentDeleteNote(id) {
+      const drafts = draftsFor(db)
+      await drafts.discard(id)
+      await db.transaction('rw', db.notes, db.note_tags, db.sync_outbox, db.note_versions, db.editor_drafts, async () => {
+        const note = await db.notes.get(id)
+        if (!note || note.purged_at) return
+        await db.notes.put(purgedNote(id, new Date().toISOString(), note))
+        await db.note_tags.where('note_id').equals(id).delete()
+        await db.note_versions.where('note_id').equals(id).delete()
+        await db.editor_drafts.delete(id)
+        await queueOutbox('note', id, 'upsert', db)
+      })
+      drafts.notify()
+      syncService.notifyOutboxChanged(undefined, db)
+    },
+
+    async emptyTrash() {
+      const ids = await this.getAllNoteIds({ view: 'trash' })
+      for (const id of ids) await this.permanentDeleteNote(id)
+    },
+
+    // --- Outbox Sync Queue ---
+    async queueOutbox(entityType, entityId, action) {
+      await db.transaction('rw', db.sync_outbox, () => queueOutbox(entityType, entityId, action, db))
+      syncService.notifyOutboxChanged(undefined, db)
+    }
   }
 }
+
+export const NotesRepository = createNotesRepository()

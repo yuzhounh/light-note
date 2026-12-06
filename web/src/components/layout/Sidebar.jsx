@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react'
 import { getLang, setLang } from '../../i18n'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
+import { syncStatusLabel } from '../../core/sync/syncStatus'
 import { 
   FileText, Folder, Book, Plus, Settings, ChevronDown, ChevronRight, X, Check, LogOut, Trash2, Sun, Moon, RefreshCw, Search, Languages
 } from 'lucide-react'
@@ -19,6 +20,8 @@ export function Sidebar({
   onCreateNote,
   onOpenSettings,
   currentUser,
+  localWorkspace,
+  onToggleWorkspace,
   onLoginGoogle,
   onLogout,
   theme,
@@ -26,6 +29,7 @@ export function Sidebar({
   onCloseMobile,
   isMobile,
   syncStatus,
+  onOpenSyncIssues,
   onSync
 }) {
   const [isGroupOpen, setIsGroupOpen] = useState(true)
@@ -35,20 +39,6 @@ export function Sidebar({
     const onLangChanged = (e) => setCurrentLang(e.detail || getLang())
     window.addEventListener('lightnote:lang-changed', onLangChanged)
     return () => window.removeEventListener('lightnote:lang-changed', onLangChanged)
-  }, [])
-
-  useEffect(() => {
-    const handleKeyDown = (e) => {
-      if ((e.key === 'l' || e.key === 'L') && !e.ctrlKey && !e.altKey && !e.metaKey) {
-        const tag = document.activeElement?.tagName
-        if (tag === 'INPUT' || tag === 'TEXTAREA' || document.activeElement?.isContentEditable) return
-        const next = getLang() === 'zh' ? 'en' : 'zh'
-        setLang(next)
-        setCurrentLang(next)
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
   }, [])
 
   const [isAddingNotebook, setIsAddingNotebook] = useState(false)
@@ -239,7 +229,7 @@ export function Sidebar({
                   >
                     <div className="flex flex-1 min-w-0 items-center gap-2 truncate">
                       <Book size={14} className={isActive ? '' : 'text-zinc-400 shrink-0'} />
-                      <span className="truncate">{nb.name}</span>
+                      <span data-no-i18n="true" className="truncate">{nb.name}</span>
                     </div>
 
                     <span
@@ -356,6 +346,12 @@ export function Sidebar({
               <span>登录 Google 账号</span>
             </button>
           )}
+          {currentUser && onToggleWorkspace && (
+            <button type="button" onClick={onToggleWorkspace}
+              className="min-h-10 w-full rounded-lg text-xs text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800">
+              {localWorkspace ? '查看账号笔记' : '查看本机笔记'}
+            </button>
+          )}
         </div>
       ) : (
       <div className="relative shrink-0 flex items-center justify-between px-3.5 py-2.5 border-t border-zinc-200 dark:border-zinc-800 text-[13.5px] text-zinc-600 dark:text-zinc-400">
@@ -399,7 +395,7 @@ export function Sidebar({
         <div className="flex items-center gap-1 shrink-0">
           {currentUser && (
             <button
-              onClick={onSync}
+                onClick={syncStatus?.status === 'error' ? onOpenSyncIssues : onSync}
               className={`p-1.5 hover:bg-[#e4e7eb] dark:hover:bg-[#363b43] hover:text-zinc-900 dark:hover:text-white transition rounded-md cursor-pointer ${
                 syncStatus?.status === 'syncing' 
                   ? 'text-amber-500' 
@@ -412,7 +408,7 @@ export function Sidebar({
                   ? '正在同步...'
                   : syncStatus?.status === 'error'
                   ? `同步异常: ${syncStatus.error || ''} (点击重试)`
-                  : `已同步${syncStatus?.lastSyncedAt ? ' (' + new Date(syncStatus.lastSyncedAt).toLocaleTimeString() + ')' : ''} (点击立即同步)`
+                  : syncStatusLabel(syncStatus)
               }
             >
               <RefreshCw size={15} className={syncStatus?.status === 'syncing' ? 'animate-spin' : ''} />
@@ -509,6 +505,13 @@ export function Sidebar({
               </button>
 
 
+              {onToggleWorkspace && (
+                <button type="button" onClick={onToggleWorkspace}
+                  className="min-h-10 w-full flex items-center gap-2 px-2 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 rounded-lg text-xs">
+                  <Folder size={14} />
+                  {localWorkspace ? '查看账号笔记' : '查看本机笔记'}
+                </button>
+              )}
               <button
                 onClick={() => {
                   setIsProfileModalOpen(false)

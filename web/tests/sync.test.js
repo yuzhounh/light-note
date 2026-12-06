@@ -1,10 +1,10 @@
 import 'fake-indexeddb/auto'
 import { after, afterEach, beforeEach, test } from 'node:test'
 import assert from 'node:assert/strict'
-import { db, deduplicateNotebooks, DEFAULT_NOTEBOOK_ID } from '../src/core/db/database.js'
+import { db, databaseForAccount, deduplicateNotebooks, DEFAULT_NOTEBOOK_ID } from '../src/core/db/database.js'
 import { NotesRepository } from '../src/core/db/notesRepository.js'
 import { noteDrafts } from '../src/core/sync/noteDrafts.js'
-import { mergeRemoteNote, mergeRemoteNotebook, pushPendingChanges } from '../src/core/sync/syncStore.js'
+import { mergeRemoteNote, mergeRemoteNotebook, pushPendingChanges, queuedUploadIssues } from '../src/core/sync/syncStore.js'
 import { buildSyncPayload } from '../src/core/sync/syncPayload.js'
 import { syncService } from '../src/core/sync/syncService.js'
 
@@ -279,9 +279,41 @@ test('sync service reports upload failure and clears the error after successful 
   assert.equal(syncService.getSyncState().status, 'error')
   assert.equal(syncService.getSyncState().outboxCount, 1)
   fail = false
-  await syncService.pushOutbox(user)
+  const [item] = await db.sync_outbox.toArray()
+  assert.ok(item.retry_at >= Date.now() + 14_000)
+  await syncService.retryQueuedUpload(item.id)
   assert.equal(syncService.getSyncState().error, null)
   assert.equal(syncService.getSyncState().outboxCount, 0)
+})
+
+test('permanent rejection identifies the note and pauses automatic retries until manually retried', async t => {
+  await createDraft('blocked', 'Rejected note')
+  await createDraft('healthy', 'Healthy note')
+  const sent = []
+  let rejectsBlocked = true
+  const schedules = []
+  t.mock.method(syncService, 'notifyOutboxChanged', delay => schedules.push(delay))
+  t.mock.method(syncService, '_uploadBatch', async () => { throw new Error('batch rejected') })
+  t.mock.method(syncService, '_uploadRecord', async (_user, _kind, id) => {
+    sent.push(id)
+    if (id === 'blocked' && rejectsBlocked) {
+      throw Object.assign(new Error('Document too large'), { code: 'invalid-argument' })
+    }
+  })
+  syncService.currentUser = { uid: 'test-user' }
+  await assert.rejects(syncService.pushOutbox(), /Document too large/)
+  const [issue] = await queuedUploadIssues(db)
+  assert.equal(issue.name, 'Rejected note')
+  assert.equal(issue.blocked, true)
+  assert.deepEqual(sent, ['blocked', 'healthy'])
+  assert.deepEqual(schedules, [])
+  await syncService.pushOutbox()
+  assert.deepEqual(sent, ['blocked', 'healthy'])
+  rejectsBlocked = false
+  await syncService.retryQueuedUpload(issue.id)
+  assert.deepEqual(sent, ['blocked', 'healthy', 'blocked'])
+  assert.equal((await queuedUploadIssues(db)).length, 0)
+  assert.equal(syncService.getSyncState().status, 'synced')
 })
 
 function fakeCloud(t, getDocs = async () => ({ forEach() {} })) {
@@ -347,15 +379,84 @@ test('a new account gets its full pull after the old request settles; late snaps
   blockOld = true
   const old = syncService.syncNow()
   await started.promise
+  await createDraft('old-local-draft', 'Keep this outside account B')
+  const nextDatabase = databaseForAccount('B')
+  t.after(async () => {
+    syncService.setUser(null)
+    await nextDatabase.delete()
+  })
   syncService.setUser({ uid: 'B' })
   const next = syncService.syncNow()
   read.resolve(cloudSnapshot([]))
   await Promise.all([old, next])
   assert.deepEqual([...new Set(requests.filter(target => target.uid === 'B').map(target => target.kind))].sort(), ['attachments', 'notebooks', 'notes'])
-  assert.ok(await db.notes.get('b-note'))
+  assert.ok(await nextDatabase.notes.get('b-note'))
+  assert.equal(await db.notes.get('b-note'), undefined)
+  assert.equal(await nextDatabase.notes.get('old-local-draft'), undefined)
+  assert.equal(await nextDatabase.sync_outbox.count(), 0)
+  assert.equal(await db.sync_outbox.count(), 1)
   const late = callbacks.find(item => item.target.uid === 'A' && item.target.kind === 'notes')
   await late.callback({ docChanges: () => [{ type: 'added', doc: { id: 'a-note', data: () => remoteNote({ id: 'a-note' }) } }] })
   assert.equal(await db.notes.get('a-note'), undefined)
+})
+
+test('a cloud edit arriving before upload is kept in history before the transaction writes', async t => {
+  fakeCloud(t)
+  await createDraft('note-1', 'Local edit')
+  const changed = remoteNote({ title: 'Other device edit', updatedAt: future })
+  const committed = []
+  const histories = () => db.note_versions.where('note_id').equals('note-1').toArray()
+  t.mock.method(syncService._firebase, 'runTransaction', async (_firestore, run) => {
+    const historyBeforeWrite = await histories()
+    const writes = []
+    await run({
+      get: async () => ({ exists: () => true, data: () => changed }),
+      set: (_ref, payload) => writes.push(payload.title),
+    })
+    assert.ok(historyBeforeWrite.some(version => version.is_conflict && version.title === changed.title))
+    committed.push(...writes)
+  })
+  syncService.currentUser = { uid: 'synthetic' }
+  await syncService.pushOutbox()
+  assert.deepEqual(committed, ['Local edit'])
+  assert.equal((await histories()).filter(version => version.is_conflict).length, 1)
+  assert.equal(await db.sync_outbox.count(), 0)
+})
+
+test('an active draft keeps the sync state pending even when there is no upload to send', async () => {
+  await createDraft('note-1', 'Earlier pending edit')
+  noteDrafts.schedule({ id: 'note-1', title: 'New edit still in progress' }, async () => {})
+  syncService.currentUser = { uid: 'synthetic' }
+  await syncService.pushOutbox()
+  assert.equal(syncService.getSyncState().status, 'pending')
+  assert.equal(syncService.getSyncState().outboxCount, 1)
+})
+
+test('a copied image is uploaded to the destination account before the note transaction', async t => {
+  fakeCloud(t)
+  t.mock.method(syncService, '_getServices', () => ({ firestore: {}, storage: {} }))
+  const sha256 = 'a'.repeat(64)
+  const path = `aa/${sha256}.png`
+  const blob = new Blob(['synthetic image'], { type: 'image/png' })
+  await db.backup_files.put({ path, sha256, blob })
+  await createDraft('copied', 'Copied note')
+  await db.notes.update('copied', { transfer_files: [path] })
+  const written = []
+  t.mock.method(syncService, '_storageRef', (_storage, name) => name)
+  t.mock.method(syncService, '_uploadBytes', async (name, bytes) => {
+    written.push({ kind: 'file', name, bytes: await bytes.text() })
+  })
+  t.mock.method(syncService._firebase, 'runTransaction', async (_firestore, run) => {
+    assert.equal(written[0]?.kind, 'file')
+    await run({ get: async () => ({ exists: () => false }),
+      set: (target, payload) => written.push({ ...target, payload }) })
+  })
+  syncService.currentUser = { uid: 'destination' }
+  await syncService.pushOutbox()
+  assert.equal(written[0].name, `users/destination/attachments/${sha256}/${sha256}.png`)
+  assert.equal(written[0].bytes, 'synthetic image')
+  assert.ok(written.some(entry => entry.kind === 'attachments' && entry.uid === 'destination' && entry.payload.noteId === 'copied'))
+  assert.deepEqual((await db.notes.get('copied')).transfer_files, [])
 })
 
 test('an account change during a local merge rolls back all old remote writes', async t => {

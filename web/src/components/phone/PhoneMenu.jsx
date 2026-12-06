@@ -1,17 +1,25 @@
-import React, { useState } from 'react'
+import React, { useEffect, useState } from 'react'
+import { Capacitor } from '@capacitor/core'
 import {
   X, Layers, Trash2, NotebookText, Settings, Plus, Check, ArrowUpDown, Rows3, Sun, Moon, Type, Download, Upload,
-  LogIn, LogOut, Pencil, ChevronUp, ChevronDown, BookOpen, UserRound, Languages,
+  LogIn, LogOut, Pencil, ChevronUp, ChevronDown, BookOpen, UserRound, Languages, Images,
 } from 'lucide-react'
 import { getLang, setLang } from '../../i18n'
 import { APP_NAME, APP_VERSION } from '../../core/version'
 import { exportBackup, importBackup } from '../../core/db/backup'
+import { clearImageCache, getImageCacheUsage } from '../../core/sync/imageCache'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
 import { CompactMenu, PhoneDialog, PhoneIconButton, PhoneScreen, useToast, ICON_STROKE } from './phoneUi'
 
 // 全屏菜单：汇总视图 + 笔记本分组（齿轮管理）+ 少量全局设置 + 页脚
 
 const DENSITY_LABEL = { compact: '紧凑', comfortable: '舒适', spacious: '宽松' }
+
+function formatCacheSize(bytes) {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / 1024 ** 2).toFixed(1)} MB`
+}
 
 function readMarkdownAutoFormat() {
   try { return localStorage.getItem('lightnote.markdownAutoFormat') !== 'false' } catch { return true }
@@ -22,7 +30,7 @@ function Icon({ as: Component, className = '' }) {
 }
 
 // 行：最小高度 48dp，图标 22dp，选中行浅主色底
-function Row({ icon, label, sub, value, count, selected, onClick, trailing, danger }) {
+function Row({ icon, label, sub, value, count, selected, onClick, trailing, danger, userLabel }) {
   return (
     <div className={`flex items-center rounded-2xl ${selected ? 'bg-tint' : ''}`}>
       <button
@@ -33,7 +41,7 @@ function Row({ icon, label, sub, value, count, selected, onClick, trailing, dang
       >
         <Icon as={icon} className={selected ? 'text-brand' : danger ? '' : 'text-muted'} />
         <span className="flex-1 min-w-0">
-          <span className="block text-[15px] truncate">{label}</span>
+          <span data-no-i18n={userLabel ? 'true' : undefined} className="block text-[15px] truncate">{label}</span>
           {sub && <span className="block text-[12px] text-muted truncate">{sub}</span>}
         </span>
         {value && <span data-no-i18n={label === '界面语言' ? 'true' : undefined} className="text-[12px] text-muted shrink-0 max-w-[40%] truncate">{value}</span>}
@@ -68,8 +76,13 @@ export function PhoneMenu({
   currentUser,
   onLoginGoogle,
   onLogout,
-  onDataImported,
   onClose,
+  cacheDatabase,
+  database,
+  onExportBackup = () => exportBackup(database),
+  onImportBackup = file => importBackup(file, database),
+  onToggleWorkspace,
+  localWorkspace,
 }) {
   useBackDismiss(true, onClose, 50)
   const [toast, showToast] = useToast()
@@ -80,6 +93,35 @@ export function PhoneMenu({
   const [renameValue, setRenameValue] = useState('')
   const [markdownAuto, setMarkdownAuto] = useState(readMarkdownAutoFormat)
   const [lang, setLangState] = useState(getLang())
+  const [cacheUsage, setCacheUsage] = useState(null)
+  const [clearingCache, setClearingCache] = useState(false)
+  const cacheOwner = Capacitor.getPlatform() === 'android' ? currentUser?.uid : null
+
+  useEffect(() => {
+    if (!cacheOwner) return
+    let current = true
+    getImageCacheUsage(cacheOwner, cacheDatabase).then(usage => {
+      if (current) setCacheUsage(usage)
+    }).catch(error => console.warn('读取图片缓存大小失败:', error))
+    return () => { current = false }
+  }, [cacheOwner, cacheDatabase])
+
+  async function handleClearImageCache() {
+    if (clearingCache) return
+    setClearingCache(true)
+    try {
+      await clearImageCache(cacheOwner, cacheDatabase)
+      setCacheUsage(await getImageCacheUsage(cacheOwner, cacheDatabase))
+      setDialog(null)
+      showToast('已清理图片缓存')
+    } catch (error) {
+      showToast('清理图片缓存失败')
+      console.warn('清理图片缓存失败:', error)
+    } finally {
+      setClearingCache(false)
+    }
+  }
+
   function toggleLang() {
     const next = lang === 'zh' ? 'en' : 'zh'
     setLang(next)
@@ -132,7 +174,9 @@ export function PhoneMenu({
   }
 
   async function handleExport() {
-    try { await exportBackup(); showToast('已导出备份') } catch (err) { showToast('导出失败：' + err.message) }
+    try {
+      if (await onExportBackup()) showToast('完整备份已导出')
+    } catch (err) { showToast('导出失败：' + err.message) }
   }
 
   async function handleImport(event) {
@@ -140,9 +184,9 @@ export function PhoneMenu({
     event.target.value = ''
     if (!file) return
     try {
-      const result = await importBackup(file)
-      showToast(`已导入 ${result.notebooks} 个笔记本、${result.notes} 篇笔记`)
-      onDataImported?.()
+      const result = await onImportBackup(file)
+      showToast(result.restoredToDevice ? `已恢复到本机笔记 · ${result.notes} 篇`
+        : `已导入 ${result.notebooks} 个笔记本、${result.notes} 篇笔记`)
     } catch (err) {
       showToast('导入失败：' + err.message)
     }
@@ -180,7 +224,7 @@ export function PhoneMenu({
             <span className="text-[12px] text-muted">{notebooks.length}</span>
           </div>
           {notebooks.map((notebook, index) => (
-            <Row key={notebook.id} icon={NotebookText} label={notebook.name}
+            <Row key={notebook.id} icon={NotebookText} label={notebook.name} userLabel
               count={notebookCounts.get(notebook.id) || 0}
               selected={currentView === 'all' && currentNotebookId === notebook.id}
               onClick={() => { onSelectNotebook(notebook.id); onClose() }}
@@ -228,19 +272,25 @@ export function PhoneMenu({
 
         <Divider />
 
-        <Row icon={Download} label="导出备份" onClick={handleExport} />
+        <Row icon={Download} label="导出完整备份" onClick={handleExport} />
         <label className="phone-pressable min-h-12 flex items-center gap-4 px-3 py-2 rounded-2xl cursor-pointer text-ink">
           <Icon as={Upload} className="text-muted" />
           <span className="flex-1 min-w-0 text-[15px]">导入备份</span>
-          <input type="file" accept=".json" onChange={handleImport} className="hidden" />
+          <input type="file" accept=".json,.zip,application/zip" onChange={handleImport} className="hidden" />
         </label>
 
+        {cacheOwner && (
+          <Row icon={Images} label="图片缓存" onClick={() => setDialog({ type: 'imageCache' })}
+            value={cacheUsage ? formatCacheSize(cacheUsage.bytes) : undefined} />
+        )}
         <Row icon={BookOpen} label="使用说明" onClick={() => setDialog({ type: 'doc' })} />
 
         <Divider />
 
         {currentUser ? (
           <>
+            <Row icon={Layers} label={localWorkspace ? '查看账号笔记' : '查看本机笔记'}
+              sub={localWorkspace ? '切换到当前 Google 账号' : '打开旧笔记与未登录时的笔记'} onClick={onToggleWorkspace} />
             <div className="min-h-12 flex items-center gap-3 pl-3 text-ink">
               <Icon as={UserRound} className="text-muted" />
               <span className="shrink-0 text-[15px] whitespace-nowrap">{currentUser.displayName || currentUser.email || '已登录'}</span>
@@ -293,15 +343,24 @@ export function PhoneMenu({
             </section>
             <section>
               <h2 className="text-ink font-semibold">登录与同步</h2>
-              <p>无需登录也能在本机记笔记；在菜单登录 Google 账号后，可与登录同一账号的其他设备同步。列表顶部显示同步状态，在列表顶部下拉可手动同步；出现“同步异常”时点状态查看原因，检查网络后重试。</p>
+              <p>未登录时，笔记保存在本机。登录 Google 后，账号笔记与登录同一账号的其他设备同步。在菜单点“查看本机笔记”可继续编辑旧共享库和未登录时的笔记。</p>
+              <p className="mt-1">账号笔记列表顶部显示保存与同步状态，下拉可手动同步。出现“同步异常”时可点状态查看原因。</p>
             </section>
             <section>
               <h2 className="text-ink font-semibold">导出与导入备份</h2>
-              <p>在菜单点“导出备份”，把本机全部笔记本与笔记导出为 JSON 文件。“导入备份”可选择此前导出的文件；相同 ID 的记录会被导入内容更新，其他记录保留，建议导入前先导出当前数据。</p>
-              <p className="mt-1">此 JSON 备份不包含历史版本和独立图片文件；笔记中的图片引用会保留，恢复后的图片显示仍取决于原图片是否可访问。</p>
+              <p>点“导出完整备份”保存当前笔记库的 ZIP 文件，其中包含历史版本、草稿和笔记引用的离线附件。</p>
+              <p className="mt-1">导入 ZIP 会恢复到“本机笔记”。旧 JSON 备份可以继续导入当前笔记库。</p>
             </section>
           </div>
         </PhoneScreen>
+      )}
+
+      {dialog?.type === 'imageCache' && (
+        <PhoneDialog title="图片缓存" onClose={() => setDialog(null)}
+          actions={[{ label: '取消', onClick: () => setDialog(null) },
+            { label: clearingCache ? '正在清理…' : '清理缓存', onClick: handleClearImageCache, danger: true }]}>
+          <p className="px-4 pb-2 text-muted">清理已下载的离线图片。下次打开时会联网重新下载。</p>
+        </PhoneDialog>
       )}
 
       {dialog?.type === 'rename' && (

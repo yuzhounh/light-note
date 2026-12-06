@@ -1,10 +1,11 @@
 import Dexie from 'dexie'
-import { noteDrafts } from '../sync/noteDrafts.js'
+import { draftsFor, noteDrafts, registerDrafts } from '../sync/noteDrafts.js'
 import { normalizeAttachmentPath } from '../sync/attachmentPaths.js'
+import { NOTE_INDEXES, noteIndexFields } from './noteIndex.js'
 
 export class LightNoteDatabase extends Dexie {
-  constructor() {
-    super('LightNoteDB')
+  constructor(name = 'LightNoteDB') {
+    super(name)
     
     this.version(1).stores({
       notebooks: 'id, name, group_id, sort_order, updated_at, deleted_at',
@@ -35,10 +36,24 @@ export class LightNoteDatabase extends Dexie {
     }).upgrade(transaction => transaction.table('notes').toCollection().modify(note => {
       note.is_deleted = deletedFlag(note)
     }))
-    this.notes.hook('creating', (_key, note) => { note.is_deleted = deletedFlag(note) })
+    this.version(6).stores({
+      notes: `id, notebook_id, title, is_pinned, is_deleted, sort_order, updated_at, deleted_at,
+        [is_deleted+notebook_id], *search_grams, ${Object.values(NOTE_INDEXES).join(', ')}`,
+      editor_drafts: 'id',
+    }).upgrade(transaction => transaction.table('notes').toCollection().modify(note => {
+      Object.assign(note, noteIndexFields(note))
+    }))
+    this.version(7).stores({ backup_files: 'path' })
+    this.notes.hook('creating', (_key, note) => {
+      note.is_deleted = deletedFlag(note)
+      Object.assign(note, noteIndexFields(note))
+    })
     this.notes.hook('updating', (changes, _key, note) => {
-      const flag = deletedFlag({ ...note, ...changes })
-      return flag === note.is_deleted ? undefined : { is_deleted: flag }
+      const next = { ...note, ...changes }
+      next.is_deleted = deletedFlag(next)
+      const changesText = !note.search_grams || next.title !== note.title ||
+        next.body_text !== note.body_text || next.purged_at !== note.purged_at
+      return { is_deleted: next.is_deleted, ...noteIndexFields(next, changesText) }
     })
   }
 }
@@ -48,11 +63,24 @@ export function deletedFlag(note) {
 }
 
 export const db = new LightNoteDatabase()
+registerDrafts(db, noteDrafts)
+const accountDatabases = new Map()
+
+export function databaseForAccount(uid) {
+  if (!uid) return db
+  if (!accountDatabases.has(uid)) {
+    accountDatabases.set(uid, new LightNoteDatabase(`LightNoteDB-account-${encodeURIComponent(uid)}`))
+  }
+  return accountDatabases.get(uid)
+}
 
 /**
  * Purge any mock/demo notes that were seeded in previous versions
  */
-export async function purgeLegacyDemoNotes() {
+export async function purgeLegacyDemoNotes(database = db) {
+  const db = database
+  const noteDrafts = draftsFor(db)
+  if (await db.settings.get('legacy-demo-checked')) return
   let removed = false
   const demoTitles = new Set([
     '具身智能',
@@ -88,8 +116,9 @@ export async function purgeLegacyDemoNotes() {
     }
     if (removed) {
       const { invalidateDownloadState } = await import('../sync/syncCursor.js')
-      await invalidateDownloadState()
+      await invalidateDownloadState(db)
     }
+    await db.settings.put({ key: 'legacy-demo-checked', value: true })
   } catch (e) {
     console.warn('Failed to purge demo notes:', e)
   }
@@ -105,7 +134,9 @@ export const DEFAULT_NOTEBOOK_ID = '4002cfd9-501b-4292-b405-9b58128259a5'
  * Deduplicate notebooks by name, merging any duplicates into canonical notebooks,
  * reassigning orphaned notes, and removing redundant local notebooks.
  */
-export async function deduplicateNotebooks() {
+export async function deduplicateNotebooks(database = db) {
+  const db = database
+  const noteDrafts = draftsFor(db)
   const merge = async () => {
     const allNbs = await db.notebooks.toArray()
     if (!allNbs.length) return
@@ -181,10 +212,12 @@ export async function deduplicateNotebooks() {
     // Also repair any notes whose notebook_id doesn't exist at all
     const remainingNbs = await db.notebooks.toArray()
     const validNbIds = new Set(remainingNbs.map(n => n.id))
-    const orphanNotes = await db.notes.filter(n => !n.purged_at && n.notebook_id &&
-      !validNbIds.has(n.notebook_id) && !pendingNotes.has(n.id) && !noteDrafts.has(n.id)).toArray()
-    for (const on of orphanNotes) {
-      await db.notes.update(on.id, { notebook_id: DEFAULT_NOTEBOOK_ID })
+    const notebookKeys = await db.notes.orderBy('notebook_id').keys()
+    for (const id of new Set(notebookKeys)) {
+      if (validNbIds.has(id)) continue
+      const orphanNotes = await db.notes.where('notebook_id').equals(id)
+        .and(n => !n.purged_at && !pendingNotes.has(n.id) && !noteDrafts.has(n.id)).primaryKeys()
+      for (const noteId of orphanNotes) await db.notes.update(noteId, { notebook_id: DEFAULT_NOTEBOOK_ID })
     }
   }
   try {
@@ -197,13 +230,16 @@ export async function deduplicateNotebooks() {
 /**
  * Initialize clean state: ensure at least one default notebook exists if completely empty, but ZERO fake notes.
  */
-export async function seedInitialData() {
-  await purgeLegacyDemoNotes()
-  await deduplicateNotebooks()
+export async function seedInitialData(database = db) {
+  const db = database
+  if (db.name === 'LightNoteDB') {
+    await purgeLegacyDemoNotes(db)
+    await deduplicateNotebooks(db)
+  }
   const count = await db.notebooks.count()
   if (count === 0) {
     const now = new Date().toISOString()
-    await db.notebooks.add({
+    await db.notebooks.put({
       id: DEFAULT_NOTEBOOK_ID,
       name: '默认',
       group_id: null,

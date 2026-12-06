@@ -132,7 +132,7 @@ test('a deferred draft conflict is fetched again even after the global checkpoin
   await syncService.syncNow()
   assert.equal((await db.notes.get('n')).title, 'n')
   assert.ok(await db.settings.get(deferredKey('A', 'notes', 'n')))
-  noteDrafts.discard('n'); remote.requests.length = 0
+  await noteDrafts.discard('n'); remote.requests.length = 0
   await syncService.syncNow()
   assert.ok(!remote.requests.filter(r => r.collection === 'notes').some(r => r.ids.includes('n')))
   assert.equal((await db.notes.get('n')).title, 'Remote new')
@@ -152,6 +152,8 @@ test('deferred data is re-fetched after local upload instead of replaying a stal
   })
   await syncService.syncNow()
   assert.equal((await db.notes.get('n')).title, 'Saved local')
+  assert.ok((await NotesRepository.getNoteVersions('n')).some(version =>
+    version.is_conflict && version.title === 'Older remote conflict'))
   assert.equal(await db.settings.get(deferredKey('A', 'notes', 'n')), undefined)
   assert.equal(await db.sync_outbox.count(), 0)
 })

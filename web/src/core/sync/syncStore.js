@@ -1,5 +1,7 @@
-import { db } from '../db/database.js'
-import { noteDrafts } from './noteDrafts.js'
+import { db as localDatabase } from '../db/database.js'
+import { draftsFor } from './noteDrafts.js'
+import { noteFingerprint, preserveNoteConflict } from './noteConflicts.js'
+import Dexie from 'dexie'
 
 export function toIsoString(value, fallback = new Date().toISOString()) {
   if (!value) return fallback
@@ -9,12 +11,12 @@ export function toIsoString(value, fallback = new Date().toISOString()) {
 }
 
 // Queue lookups start from the entity_id index instead of scanning every queued item of a type.
-const queuedFor = (entityType, entityId) => db.sync_outbox.where('entity_id').equals(entityId)
+const queuedFor = (db, entityType, entityId) => db.sync_outbox.where('entity_id').equals(entityId)
   .and(item => item.entity_type === entityType)
 
 // A fresh queue ID is the acknowledgement token for this exact local change.
-export async function queueOutbox(entityType, entityId, action = 'upsert') {
-  await queuedFor(entityType, entityId).delete()
+export async function queueOutbox(entityType, entityId, action = 'upsert', db = localDatabase) {
+  await queuedFor(db, entityType, entityId).delete()
   return db.sync_outbox.add({
     entity_type: entityType, entity_id: entityId, action,
     created_at: new Date().toISOString(), retry_count: 0
@@ -32,14 +34,19 @@ export function purgedNote(id, now, local = {}) {
   }
 }
 
-export async function mergeRemoteNote(remote, type = 'modified', onBlocked = null) {
+export async function mergeRemoteNote(remote, type = 'modified', onBlocked = null, db = localDatabase) {
   // Physical removal has no durable deletion event for an offline desktop.
   // Both clients propagate deletion through deletedAt/purgedAt instead.
   if (type === 'removed') return false
-  return db.transaction('rw', db.notes, db.sync_outbox, async () => {
+  return db.transaction('rw', db.notes, db.sync_outbox, db.note_versions, db.editor_drafts, async () => {
     const local = await db.notes.get(remote.id)
-    const pending = await queuedFor('note', remote.id).count()
-    if (pending || noteDrafts.has(remote.id)) { onBlocked?.(); return false }
+    const pending = await queuedFor(db, 'note', remote.id).count()
+    const draft = draftsFor(db).get(remote.id) ?? await db.editor_drafts.get(remote.id)
+    if (pending || draft) {
+      if (local) await preserveNoteConflict(db, draft ? { ...local, ...draft, sync_base_key: local.sync_base_key } : local, remote)
+      onBlocked?.()
+      return false
+    }
     const updatedAt = toIsoString(remote.updatedAt)
     if (local && new Date(local.updated_at) >= new Date(updatedAt)) return false
     const deletedAt = toIsoString(remote.deletedAt, null)
@@ -52,7 +59,8 @@ export async function mergeRemoteNote(remote, type = 'modified', onBlocked = nul
       is_deleted: (deletedAt || purgedAt || remote.isDeleted) ? 1 : 0,
       sort_order: Number(remote.sortOrder ?? 1),
       created_at: toIsoString(remote.createdAt), updated_at: updatedAt,
-      deleted_at: deletedAt, purged_at: purgedAt, version: Number(remote.version || 1)
+      deleted_at: deletedAt, purged_at: purgedAt, version: Number(remote.version || 1),
+      sync_base_key: await Dexie.waitFor(noteFingerprint(remote))
     }
     // Missing tags means unknown, not an instruction to clear desktop labels.
     if (Array.isArray(remote.tags)) record.tags = remote.tags
@@ -64,11 +72,11 @@ export async function mergeRemoteNote(remote, type = 'modified', onBlocked = nul
   })
 }
 
-export async function mergeRemoteNotebook(remote, type = 'modified', onBlocked = null) {
+export async function mergeRemoteNotebook(remote, type = 'modified', onBlocked = null, db = localDatabase) {
   if (type === 'removed') return false
   return db.transaction('rw', db.notebooks, db.sync_outbox, async () => {
     const local = await db.notebooks.get(remote.id)
-    const pending = await queuedFor('notebook', remote.id).count()
+    const pending = await queuedFor(db, 'notebook', remote.id).count()
     const updatedAt = toIsoString(remote.updatedAt)
     if (pending) { onBlocked?.(); return false }
     if (local && new Date(local.updated_at) >= new Date(updatedAt)) return false
@@ -83,14 +91,15 @@ export async function mergeRemoteNotebook(remote, type = 'modified', onBlocked =
   })
 }
 
-export async function prepareUpload(item, assertCurrent = () => {}) {
-  return db.transaction('rw', db.notes, db.notebooks, db.sync_outbox, async () => {
+export async function prepareUpload(item, assertCurrent = () => {}, db = localDatabase) {
+  return db.transaction('rw', db.notes, db.notebooks, db.sync_outbox, db.editor_drafts, async () => {
     assertCurrent()
     if (!await db.sync_outbox.get(item.id)) return null
-    if (item.entity_type === 'note' && noteDrafts.has(item.entity_id)) return null
+    if (item.entity_type === 'note' &&
+      (draftsFor(db).has(item.entity_id) || await db.editor_drafts.get(item.entity_id))) return null
     const table = item.entity_type === 'note' ? db.notes
       : item.entity_type === 'notebook' ? db.notebooks : null
-    if (!table) throw new Error(`不支持的同步类型：${item.entity_type}`)
+    if (!table) throw Object.assign(new Error(`不支持的同步类型：${item.entity_type}`), { code: 'invalid-argument' })
     let record = await table.get(item.entity_id)
     // Upgrade queued hard deletes from older web versions to durable tombstones.
     if (item.action === 'delete') {
@@ -100,7 +109,7 @@ export async function prepareUpload(item, assertCurrent = () => {}) {
             created_at: record?.created_at || now, updated_at: now, deleted_at: now }
       await table.put(record)
     }
-    if (!record) throw new Error('待上传记录不存在，已保留同步队列')
+    if (!record) throw Object.assign(new Error('待上传记录不存在，已保留同步队列'), { code: 'not-found' })
     assertCurrent()
     return record
   })
@@ -109,34 +118,70 @@ export async function prepareUpload(item, assertCurrent = () => {}) {
 // One commit carries up to this many records and roughly this much text, well under Firestore's 500 writes / 10 MiB.
 const BATCH_RECORDS = 100
 const BATCH_CHARS = 4_000_000
+const TERMINAL_UPLOAD_ERRORS = new Set([
+  'invalid-argument', 'permission-denied', 'not-found', 'out-of-range',
+  'unimplemented', 'storage/unauthorized', 'storage/invalid-format',
+])
+
+export async function queuedUploadIssues(db) {
+  const items = await db.sync_outbox.filter(item => Boolean(item.last_error)).toArray()
+  return Promise.all(items.map(async item => {
+    const table = item.entity_type === 'note' ? db.notes : db.notebooks
+    const record = await table.get(item.entity_id)
+    return { id: item.id, entityType: item.entity_type, entityId: item.entity_id,
+      name: record?.title || record?.name || '记录已不存在',
+      error: item.last_error, blocked: Boolean(item.retry_blocked), retryAt: item.retry_at || 0 }
+  }))
+}
 
 /**
  * Uploads queued records, several per commit when `uploadBatch` is given. A failed batch is retried one
  * record at a time. Keep failures queued and report the first one after attempting the other records.
  */
-export async function pushPendingChanges(upload, assertCurrent = () => {}, uploadBatch = null) {
+export async function pushPendingChanges(upload, assertCurrent = () => {}, uploadBatch = null, db = localDatabase,
+  { honorRetrySchedule = false } = {}) {
   const items = await db.sync_outbox.toArray()
   assertCurrent()
   const latest = new Map()
   for (const item of items) latest.set(`${item.entity_type}:${item.entity_id}`, item)
   // New changes have a higher queue ID and survive this acknowledgement.
-  const acknowledge = item => db.transaction('rw', db.sync_outbox, async () => {
-    assertCurrent()
-    await queuedFor(item.entity_type, item.entity_id).and(queued => queued.id <= item.id).delete()
-    assertCurrent()
-  })
+  const acknowledge = async ({ item, record }) => {
+    const syncBase = item.entity_type === 'note' ? await noteFingerprint(record) : null
+    await db.transaction('rw', db.sync_outbox, db.notes, async () => {
+      assertCurrent()
+      if (syncBase) {
+        const updated = { sync_base_key: syncBase }
+        if (record.transfer_files?.length && await db.sync_outbox.get(item.id)) updated.transfer_files = []
+        await db.notes.update(item.entity_id, updated)
+      }
+      await queuedFor(db, item.entity_type, item.entity_id).and(queued => queued.id <= item.id).delete()
+      assertCurrent()
+    })
+  }
   let firstFailure
-  const rememberFailure = error => {
+  const rememberFailure = async (item, error) => {
     assertCurrent()
     firstFailure ??= error
+    const code = String(error?.code || '').replace(/^firestore\//, '')
+    const retryCount = (item.retry_count || 0) + 1
+    const blocked = TERMINAL_UPLOAD_ERRORS.has(code)
+    const delay = Math.min(30 * 60_000, 15_000 * 2 ** Math.min(retryCount - 1, 7))
+    await db.transaction('rw', db.sync_outbox, async () => {
+      assertCurrent()
+      await db.sync_outbox.update(item.id, {
+        retry_count: retryCount, last_error: String(error?.message || '上传失败').slice(0, 600),
+        retry_blocked: blocked ? 1 : 0, retry_at: blocked ? 0 : Date.now() + delay,
+      })
+      assertCurrent()
+    })
   }
   const uploadOne = async ({ item, record }) => {
     try {
       assertCurrent()
       await upload(item.entity_type, item.entity_id, record)
-      await acknowledge(item)
+      await acknowledge({ item, record })
     } catch (error) {
-      rememberFailure(error)
+      await rememberFailure(item, error)
     }
   }
   let batch = [], chars = 0
@@ -153,20 +198,25 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
       return
     }
     assertCurrent()
-    for (const entry of entries) await acknowledge(entry.item)
+    for (const entry of entries) await acknowledge(entry)
   }
   for (const item of latest.values()) {
     assertCurrent()
+    if (honorRetrySchedule && (item.retry_blocked || item.retry_at > Date.now())) continue
     let record
     try {
-      record = await prepareUpload(item, assertCurrent)
+      record = await prepareUpload(item, assertCurrent, db)
     } catch (error) {
-      rememberFailure(error)
+      await rememberFailure(item, error)
       continue
     }
     assertCurrent()
     if (!record) continue
-    if (!uploadBatch) { await uploadOne({ item, record }); continue }
+    if (!uploadBatch || record.transfer_files?.length) {
+      await flush()
+      await uploadOne({ item, record })
+      continue
+    }
     const size = JSON.stringify(record).length
     if (batch.length && (batch.length >= BATCH_RECORDS || chars + size > BATCH_CHARS)) await flush()
     batch.push({ item, record }); chars += size

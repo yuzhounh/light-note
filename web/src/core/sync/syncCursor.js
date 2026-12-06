@@ -1,5 +1,5 @@
 import { Timestamp } from 'firebase/firestore'
-import { db } from '../db/database.js'
+import { db as localDatabase } from '../db/database.js'
 
 export const SYNC_PAGE_SIZE = 200
 const PREFIX = 'lightnote-sync:cursor:v1:'
@@ -37,12 +37,12 @@ export function serverRecords(snapshot) {
   return rows
 }
 
-export async function prepareDownloadOwner(uid, assertCurrent) {
+export async function prepareDownloadOwner(uid, assertCurrent, db = localDatabase) {
   return db.transaction('rw', db.settings, async () => {
     assertCurrent()
     const owner = (await db.settings.get(OWNER))?.value
     let epoch = (await db.settings.get(EPOCH))?.value || 0
-    // The current local note cache is shared: account switches must rebuild its download frontier.
+    // Changing a cache's owner invalidates its cursor. Production uses a separate cache per account.
     if (owner !== uid) {
       await db.settings.where('key').startsWith(PREFIX).delete()
       epoch++
@@ -53,11 +53,11 @@ export async function prepareDownloadOwner(uid, assertCurrent) {
   })
 }
 
-export async function assertDownloadEpoch(epoch) {
+export async function assertDownloadEpoch(epoch, db = localDatabase) {
   if (((await db.settings.get(EPOCH))?.value || 0) !== epoch) throw new Error('本机数据已经改变，正在重新建立同步断点')
 }
 
-export async function invalidateDownloadState() {
+export async function invalidateDownloadState(db = localDatabase) {
   return db.transaction('rw', db.settings, async () => {
     const epoch = (await db.settings.get(EPOCH))?.value || 0
     await db.settings.where('key').startsWith(PREFIX).delete()
@@ -74,7 +74,7 @@ export function deltaQuery(api, reference, cursor, after = null, pageSize = null
   return api.query(reference, ...constraints)
 }
 
-export async function pullCollection({ api, reference, uid, kind, epoch, assertCurrent, commitPage }) {
+export async function pullCollection({ api, reference, uid, kind, epoch, assertCurrent, commitPage, db = localDatabase }) {
   const key = cursorKey(uid, kind)
   let state = (await db.settings.get(key))?.value
   assertCurrent()

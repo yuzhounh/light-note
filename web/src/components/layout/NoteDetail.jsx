@@ -1,10 +1,13 @@
 import React, { lazy, Suspense, useRef } from 'react'
 import { ArrowLeft, Trash2, History } from 'lucide-react'
 import { countWords, formatInfoTime } from '../../core/noteInfo'
+import { syncStatusLabel } from '../../core/sync/syncStatus'
 const LightEditor = lazy(() => import('../../editor/LightEditor').then(module => ({ default: module.LightEditor })))
 
 export function NoteDetail({
   note,
+  syncStatus,
+  resolveStoredAttachment,
   onUpdateTitle,
   onUpdateContent,
   onBackMobile,
@@ -15,6 +18,7 @@ export function NoteDetail({
   onFocused,
 }) {
   const editorRef = useRef(null)
+  const statusText = syncStatusLabel(syncStatus)
 
   if (!note) {
     return (
@@ -45,6 +49,7 @@ export function NoteDetail({
             <ArrowLeft size={24} strokeWidth={1.8} />
           </button>
 
+          <span role="status" data-no-i18n="true" className="truncate text-xs text-muted">{statusText}</span>
           <div className="flex items-center">
             {onOpenHistory && (
               <button
@@ -83,6 +88,7 @@ export function NoteDetail({
           title={note.title || ''}
           onUpdateTitle={onUpdateTitle}
           content={note.content_snapshot || note.body_html || ''}
+          resolveStoredAttachment={resolveStoredAttachment}
           onChange={onUpdateContent}
           isMobile={isMobile}
           autoFocus={autoFocus}
@@ -95,6 +101,7 @@ export function NoteDetail({
       {!isMobile && (
         <div className="h-8 shrink-0 flex items-center justify-between gap-4 px-4 border-t border-zinc-100 dark:border-zinc-800 text-xs text-zinc-500 dark:text-zinc-400 select-none">
           <div className="flex items-center gap-4 min-w-0 truncate">
+            <span role="status" data-no-i18n="true">{statusText}</span>
             <span>字数统计：{countWords(note.body_text)}</span>
             <span>创建于 {formatInfoTime(note.created_at || note.updated_at)}</span>
             <span>编辑于 {formatInfoTime(note.updated_at)}</span>

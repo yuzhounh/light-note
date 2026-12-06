@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react'
+import { syncStatusLabel } from '../../core/sync/syncStatus'
 import { Capacitor } from '@capacitor/core'
 import { Menu, FileText, X, ArrowUpDown, Check, Search, Plus } from 'lucide-react'
 import { NoteContextMenu } from './NoteContextMenu'
@@ -39,19 +40,18 @@ function OptionRow({ checked, onClick, children }) {
   )
 }
 
-function SyncLabel({ state }) {
-  const text = state?.status === 'syncing' ? '正在同步'
-    : state?.status === 'synced' ? '已同步'
-    : state?.status === 'error' ? '同步异常' : null
-  if (state?.status === 'error') return <button type="button" role="status" aria-live="polite"
-    onClick={() => window.alert(`同步异常\n${state.error || '请检查网络后下拉重试'}`)}
+function SyncLabel({ state, onOpenIssues }) {
+  const text = syncStatusLabel(state)
+  if (state?.status === 'error') return <button type="button" data-no-i18n="true"
+    onClick={onOpenIssues}
     className="text-[11px] font-normal whitespace-nowrap text-rose-500 cursor-pointer">{text}</button>
-  return text ? <span role="status" aria-live="polite" aria-label={state.status === 'error' ? `同步异常：${state.error || '请下拉重试'}` : text}
-    className={`text-[11px] font-normal whitespace-nowrap ${state.status === 'error' ? 'text-rose-500' : 'text-zinc-400 dark:text-zinc-500'}`}>{text}</span> : null
+  return text ? <span role="status" data-no-i18n="true" className={`text-[11px] font-normal whitespace-nowrap ${state.status === 'save-error' ? 'text-rose-500' : 'text-zinc-400 dark:text-zinc-500'}`}>{text}</span> : null
 }
 
 export function NoteList({
   notes,
+  hasMore,
+  onLoadMore,
   activeNoteId,
   onSelectNote,
   onCreateNote,
@@ -60,10 +60,13 @@ export function NoteList({
   currentNotebookName,
   notebooks = [],
   currentNotebookId = null,
+  currentView,
   onOpenSidebar,
   onSoftDelete,
   onOpenHistory,
+  onCopyToAccount,
   syncStatus,
+  onOpenSyncIssues,
   onSync,
   sort = { by: 'created', descending: true },
   onSortChange,
@@ -96,7 +99,6 @@ export function NoteList({
     return () => document.removeEventListener('pointerdown', handlePointerDown)
   }, [isOptionsOpen])
 
-  const [visibleCount, setVisibleCount] = useState(25)
   const [activeActionNote, setActiveActionNote] = useState(null)
   const [actionAnchor, setActionAnchor] = useState(null)
   const [pressedNoteId, setPressedNoteId] = useState(null)
@@ -207,7 +209,7 @@ export function NoteList({
 
   // Check if all displayed notes belong to the same notebook
   const isSingleNotebook = Boolean(currentNotebookId) || (
-    notes.length > 0 && notes.every(n => (n.notebook_id || null) === (notes[0].notebook_id || null))
+    !hasMore && notes.length > 0 && notes.every(n => (n.notebook_id || null) === (notes[0].notebook_id || null))
   )
 
   function getNotebookName(notebookId) {
@@ -216,20 +218,13 @@ export function NoteList({
     return found ? found.name : '未归类'
   }
 
-  // Editing a note keeps the Android list mounted, including its rendered pages.
   useEffect(() => {
-    setVisibleCount(25)
-    if (isAndroidApp && scrollRef.current) scrollRef.current.scrollTop = 0
-  }, [isAndroidApp ? null : notes.length, searchQuery, currentNotebookName,
-    isAndroidApp ? currentNotebookId : null, isAndroidApp ? sort.by : null, isAndroidApp ? sort.descending : null])
+    if (scrollRef.current) scrollRef.current.scrollTop = 0
+  }, [searchQuery, currentNotebookId, currentView, sort.by, sort.descending])
 
   function handleScroll(e) {
     const { scrollTop, scrollHeight, clientHeight } = e.currentTarget
-    if (scrollTop + clientHeight >= scrollHeight - 120) {
-      if (visibleCount < notes.length) {
-        setVisibleCount(prev => Math.min(prev + 20, notes.length))
-      }
-    }
+    if (hasMore && scrollTop + clientHeight >= scrollHeight - 120) onLoadMore?.()
   }
 
   function startPull(e) {
@@ -291,7 +286,7 @@ export function NoteList({
 
   useEffect(() => () => clearTimeout(longPressTimerRef.current), [])
 
-  const visibleNotes = notes.slice(0, visibleCount)
+  const visibleNotes = notes
   const isCompactHeader = isAndroidApp && isMobile
   const ScrollContainer = isCompactHeader ? 'div' : React.Fragment
 
@@ -311,7 +306,7 @@ export function NoteList({
           <div className="flex items-center gap-2.5 min-w-0">
             <img src="/favicon.svg" alt="LightNote" className="w-7 h-7 rounded-lg shadow-xs shrink-0" />
             <span className="font-bold text-base text-zinc-900 dark:text-zinc-100 tracking-tight">LightNote</span>
-            <SyncLabel state={syncStatus} />
+            <SyncLabel state={syncStatus} onOpenIssues={onOpenSyncIssues} />
           </div>
           <button
             onClick={onOpenSidebar}
@@ -329,7 +324,7 @@ export function NoteList({
           <div className="flex items-center gap-2.5">
             <img src="/favicon.svg" alt="LightNote" className="w-7 h-7 rounded-lg shadow-xs shrink-0" />
             <span className="font-bold text-base text-zinc-900 dark:text-zinc-100 tracking-tight">LightNote</span>
-            <SyncLabel state={syncStatus} />
+            <SyncLabel state={syncStatus} onOpenIssues={onOpenSyncIssues} />
             {searchQuery && (
               <span className="text-[11px] px-2 py-0.5 rounded-full bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400 font-medium">
                 搜索中
@@ -395,10 +390,13 @@ export function NoteList({
       {/* Category & Status Subheader */}
       <div className={`note-list-toolbar ${isCompactHeader ? 'sticky top-0 z-20 px-3 h-12 gap-2 bg-white dark:bg-zinc-950' : 'px-4 py-2'} border-b border-zinc-100 dark:border-zinc-800/60 text-xs text-zinc-700 dark:text-zinc-300 font-medium flex items-center justify-between shrink-0`}>
         <div className="flex items-center gap-1.5 min-w-0">
-          <span className="truncate">
+          <span data-no-i18n={!searchQuery && currentNotebookId ? 'true' : undefined} className="truncate">
             {searchQuery ? (isCompactHeader ? '搜索结果' : `搜索: "${searchQuery}"`) : (currentNotebookName || '全部笔记')}
           </span>
-          <span className="text-zinc-400 shrink-0">{isCompactHeader ? `· ${notes.length}` : (currentLang === 'en' ? `(${notes.length})` : `(${notes.length}条)`)}</span>
+          <span className="text-zinc-400 shrink-0" title={hasMore ? '已载入笔记' : undefined}>
+            {hasMore ? `(${notes.length}+)` : isCompactHeader ? `· ${notes.length}`
+              : currentLang === 'en' ? `(${notes.length})` : `(${notes.length}条)`}
+          </span>
         </div>
         <div className="flex items-center gap-2 shrink-0">
           {onSortChange && (
@@ -445,11 +443,7 @@ export function NoteList({
               清除搜索
             </button>
           )}
-          {!isCompactHeader && notes.length > visibleNotes.length && (
-            <span className="text-[11px] text-zinc-400 font-normal">
-              已载入 {visibleNotes.length}
-            </span>
-          )}
+          {!isMobile && <SyncLabel state={syncStatus} onOpenIssues={onOpenSyncIssues} />}
         </div>
       </div>
 
@@ -500,12 +494,12 @@ export function NoteList({
                     {/* Top part: Lines 1-3 (Title + Preview) */}
                     <div className="min-w-0">
                       <div className={`${cardStyle.titleGap} flex items-center gap-1.5`}>
-                        <h4 className={`${isAndroidApp ? 'text-[13.5px]' : 'text-[15px]'} font-semibold truncate text-zinc-900 dark:text-zinc-100`}>
+                         <h4 data-no-i18n={note.title ? 'true' : undefined} className={`${isAndroidApp ? 'text-[13.5px]' : 'text-[15px]'} font-semibold truncate text-zinc-900 dark:text-zinc-100`}>
                           {highlightMatch(note.title || '无标题', searchQuery)}
                         </h4>
                       </div>
 
-                      <p className={`${isAndroidApp ? 'text-[12px]' : 'text-[14px]'} text-zinc-600 dark:text-zinc-400 line-clamp-2 ${cardStyle.summary}`}>
+                       <p data-no-i18n={note.body_text ? 'true' : undefined} className={`${isAndroidApp ? 'text-[12px]' : 'text-[14px]'} text-zinc-600 dark:text-zinc-400 line-clamp-2 ${cardStyle.summary}`}>
                         {highlightMatch(getNotePreviewText(note.body_text), searchQuery)}
                       </p>
                     </div>
@@ -523,6 +517,7 @@ export function NoteList({
                                 : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400'
                             }`}
                             title={getNotebookName(note.notebook_id)}
+                            data-no-i18n={note.notebook_id ? 'true' : undefined}
                           >
                             {getNotebookName(note.notebook_id)}
                           </span>
@@ -541,10 +536,10 @@ export function NoteList({
             })}
 
 
-            {visibleCount < notes.length && (
-              <div className="py-2 text-center text-xs text-zinc-400">
-                {isCompactHeader ? `已显示 ${visibleNotes.length} / ${notes.length}，向下滚动查看更多` : '向下滚动加载更多...'}
-              </div>
+            {hasMore && (
+              <button type="button" onClick={onLoadMore} className="min-h-10 w-full text-center text-xs text-zinc-500 dark:text-zinc-400">
+                加载更多笔记
+              </button>
             )}
           </>
         )}
@@ -554,7 +549,7 @@ export function NoteList({
       {/* One anchored menu for Android, browser long press and desktop right click. */}
       {isViewActive && activeActionNote && actionAnchor && (
         <NoteContextMenu note={activeActionNote} anchor={actionAnchor} scrollElement={scrollRef.current}
-          onClose={closeActionMenu} onOpenHistory={onOpenHistory}
+          onClose={closeActionMenu} onOpenHistory={onOpenHistory} onCopyToAccount={onCopyToAccount}
           onSoftDelete={isMobile ? undefined : onSoftDelete} />
       )}
     </div>

@@ -1,10 +1,10 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { History, Trash2 } from 'lucide-react'
+import { Copy, History, Trash2 } from 'lucide-react'
 import { countWords, formatInfoTime } from '../../core/noteInfo'
 import { contextMenuPosition } from './contextMenuPosition'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
 
-export function NoteContextMenu({ note, anchor, scrollElement, onClose, onOpenHistory, onSoftDelete }) {
+export function NoteContextMenu({ note, anchor, scrollElement, onClose, onOpenHistory, onCopyToAccount, onSoftDelete }) {
   const menuRef = useRef(null)
   const nextPressRef = useRef(false)
   const [position, setPosition] = useState(null)
@@ -62,6 +62,11 @@ export function NoteContextMenu({ note, anchor, scrollElement, onClose, onOpenHi
             className="w-full h-14 min-h-14 flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition cursor-pointer">
             <History size={18} /><span>历史版本</span>
           </button>}
+          {onCopyToAccount && !note.is_deleted && <button type="button"
+            onClick={() => { onClose(); onCopyToAccount([note.id]) }}
+            className="w-full min-h-12 flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800">
+            <Copy size={18} /><span>复制到账号笔记</span>
+          </button>}
           {onSoftDelete && <button type="button"
             onClick={() => { onClose(); if (confirm('确定将该笔记移入回收站？')) onSoftDelete(note.id) }}
             className="w-full h-14 min-h-14 flex items-center gap-3 px-3 rounded-lg text-sm font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer">
@@ -69,7 +74,7 @@ export function NoteContextMenu({ note, anchor, scrollElement, onClose, onOpenHi
           </button>}
         </div>
         <div className="mt-2 border-t border-zinc-200 dark:border-zinc-700 pt-2 px-3 pb-1 text-xs leading-5 text-zinc-500 dark:text-zinc-400">
-          <div>字数统计：{countWords(note.body_text)}</div>
+          <div>字数统计：{note.word_count ?? countWords(note.body_text)}</div>
           <div>创建于 {formatInfoTime(note.created_at || note.updated_at)}</div>
           <div>编辑于 {formatInfoTime(note.updated_at)}</div>
         </div>

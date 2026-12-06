@@ -11,20 +11,20 @@ function formatTime(iso) {
 }
 
 /** 历史版本：左侧版本列表，右侧预览，可把所选版本恢复为当前内容。 */
-export function HistoryModal({ note, onClose, onRestore }) {
+export function HistoryModal({ note, onClose, onRestore, repository = NotesRepository }) {
   const [versions, setVersions] = useState(null)
   const [selectedId, setSelectedId] = useState(null)
   useBackDismiss(true, onClose, 60)
 
   useEffect(() => {
     let cancelled = false
-    NotesRepository.getNoteVersions(note.id).then(list => {
+    repository.getNoteVersions(note.id).then(list => {
       if (cancelled) return
       setVersions(list)
       setSelectedId(list[0]?.id ?? null)
     })
     return () => { cancelled = true }
-  }, [note.id])
+  }, [note.id, repository])
 
   useEffect(() => {
     const onKey = e => { if (e.key === 'Escape') onClose() }
@@ -74,7 +74,10 @@ export function HistoryModal({ note, onClose, onRestore }) {
                   }`}
                 >
                   <div>{formatTime(version.created_at)}</div>
-                  <div className="truncate opacity-70 mt-0.5">{version.title || '无标题笔记'}</div>
+                  {version.is_conflict && <div className="mt-0.5 font-medium text-amber-700 dark:text-amber-300">
+                    {version.source === 'draft' ? '恢复的本机草稿' : '另一端的编辑版本'}
+                  </div>}
+                  <div data-no-i18n={version.title ? 'true' : undefined} className="truncate opacity-70 mt-0.5">{version.title || '无标题笔记'}</div>
                 </button>
               ))}
             </div>
@@ -82,13 +85,19 @@ export function HistoryModal({ note, onClose, onRestore }) {
             <div className="flex-1 min-w-0 overflow-y-auto p-5">
               {selected && (
                 <>
-                  <h4 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 mb-3">
+                  <h4 data-no-i18n={selected.title ? 'true' : undefined} className="text-base font-semibold text-zinc-900 dark:text-zinc-100 mb-3">
                     {selected.title || '无标题笔记'}
                   </h4>
-                  <div
-                    className="text-sm leading-6 text-zinc-800 dark:text-zinc-200 break-words [&_img]:max-w-full [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:pl-5 [&_ol]:pl-5 [&_h1]:text-lg [&_h1]:font-semibold [&_h2]:text-base [&_h2]:font-semibold [&_p]:my-2"
-                    dangerouslySetInnerHTML={{ __html: selected.body_html || '' }}
-                  />
+                  {selected.is_conflict ? (
+                    <div data-no-i18n="true" className="text-sm leading-6 whitespace-pre-wrap break-words text-zinc-800 dark:text-zinc-200">
+                      {selected.body_text}
+                    </div>
+                  ) : (
+                    <div data-no-i18n="true"
+                      className="text-sm leading-6 text-zinc-800 dark:text-zinc-200 break-words [&_img]:max-w-full [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:pl-5 [&_ol]:pl-5 [&_h1]:text-lg [&_h1]:font-semibold [&_h2]:text-base [&_h2]:font-semibold [&_p]:my-2"
+                      dangerouslySetInnerHTML={{ __html: selected.body_html || '' }}
+                    />
+                  )}
                 </>
               )}
             </div>

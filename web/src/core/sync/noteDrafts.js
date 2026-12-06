@@ -2,6 +2,7 @@
 export class DraftAutosave {
   entries = new Map()
   saving = new Map()
+  writing = new Map()
   listeners = new Set()
   generation = 0
 
@@ -10,6 +11,7 @@ export class DraftAutosave {
 
   subscribe(listener) {
     this.listeners.add(listener)
+    this.notify()
     return () => this.listeners.delete(listener)
   }
 
@@ -20,9 +22,32 @@ export class DraftAutosave {
   }
 
   schedule(note, save) {
-    this.discard(note.id)
-    const entry = { note, save }
+    this.generation++
+    clearTimeout(this.entries.get(note.id)?.timer)
+    const entry = { note, save, token: crypto.randomUUID(), capturedAt: Date.now() }
     this.entries.set(note.id, entry)
+    if (this.database) {
+      const previous = this.writing.get(note.id)
+      entry.persisted = Promise.resolve(previous).catch(() => {}).then(async () => {
+        if (this.entries.get(note.id) !== entry) return
+        await this.database.editor_drafts.put({
+          id: note.id, token: entry.token, captured_at: entry.capturedAt,
+          base_updated_at: note.updated_at, title: note.title,
+          body_html: note.body_html, body_text: note.body_text, body_json: note.body_json,
+        })
+      })
+      this.writing.set(note.id, entry.persisted)
+      const done = () => {
+        if (this.writing.get(note.id) === entry.persisted) this.writing.delete(note.id)
+      }
+      entry.persisted.then(done, error => {
+        done()
+        if (this.entries.get(note.id) === entry) {
+          entry.error = error
+          this.notify()
+        }
+      })
+    }
     entry.timer = setTimeout(() => {
       this.flush(note.id).catch(error => console.warn('Auto-save failed:', error))
     }, 500)
@@ -38,7 +63,11 @@ export class DraftAutosave {
       await previous.catch(() => {})
       return this.flush(id)
     }
-    const job = Promise.resolve().then(() => entry.save(entry.note))
+    const job = Promise.resolve().then(async () => {
+      await entry.persisted?.catch(() => {})
+      await entry.save(entry.note)
+      await this.removePersisted(id, entry.token)
+    })
     this.saving.set(id, job)
     try {
       await job
@@ -59,11 +88,45 @@ export class DraftAutosave {
     await Promise.all([...this.entries.keys()].map(id => this.flush(id)))
   }
 
-  discard(id) {
+  async discard(id) {
+    const entry = this.entries.get(id)
     this.generation++
-    clearTimeout(this.entries.get(id)?.timer)
+    clearTimeout(entry?.timer)
     this.entries.delete(id)
+    if (entry?.persisted) {
+      await entry.persisted.catch(() => {})
+      await this.removePersisted(id, entry.token)
+    }
+  }
+
+  async removePersisted(id, token) {
+    const database = this.database
+    if (!database) return
+    await database.transaction('rw', database.editor_drafts, async () => {
+      if ((await database.editor_drafts.get(id))?.token === token) await database.editor_drafts.delete(id)
+    })
+  }
+
+  async recover(save) {
+    const database = this.database
+    if (!database) return
+    for (const draft of await database.editor_drafts.toArray()) {
+      if (this.has(draft.id)) continue
+      await save(draft)
+      await this.removePersisted(draft.id, draft.token)
+    }
   }
 }
 
 export const noteDrafts = new DraftAutosave()
+const controllers = new WeakMap()
+
+export function registerDrafts(database, controller = new DraftAutosave()) {
+  controller.database = database
+  controllers.set(database, controller)
+  return controller
+}
+
+export function draftsFor(database) {
+  return controllers.get(database) ?? registerDrafts(database)
+}

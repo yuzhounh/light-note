@@ -130,6 +130,27 @@ const DICT = {
   '退出登录': 'Sign out',
   '已登录': 'Signed in',
   '已同步': 'Synced',
+  '已保存到本机': 'Saved on this device',
+  '正在保存到本机': 'Saving on this device',
+  '本机保存失败': 'Could not save on this device',
+  '待上传': 'Pending upload',
+  '本机笔记': 'On-device notes',
+  '查看本机笔记': 'View on-device notes',
+  '查看账号笔记': 'View account notes',
+  '复制到账号笔记': 'Copy to account notes',
+  '目标笔记本': 'Destination notebook',
+  '复制笔记': 'Copy notes',
+  '同步问题': 'Sync issues',
+  '已暂停自动重试': 'Automatic retries paused',
+  '定位记录': 'Locate item',
+  '重试上传': 'Retry upload',
+  '导出完整备份': 'Export complete backup',
+  '加载更多笔记': 'Load more notes',
+  '图片缓存': 'Image cache',
+  '清理缓存': 'Clear cache',
+  '已清理图片缓存': 'Image cache cleared',
+  '另一端的编辑版本': 'Edit from another device',
+  '恢复的本机草稿': 'Recovered local draft',
   '正在同步': 'Syncing',
   '正在同步...': 'Syncing...',
   '同步异常': 'Sync error',
@@ -277,13 +298,22 @@ const DICT = {
 
 const origText = new WeakMap()
 const origAttr = new WeakMap()
+const attributes = ['placeholder', 'title', 'aria-label', 'alt']
+const ownContent = '[data-no-i18n], .notranslate, [translate="no"], [contenteditable="true"]'
+let preference
 
 export function getLang() {
+  if (preference) return preference
   try {
     return localStorage.getItem(STORAGE_KEY) === 'en' ? 'en' : 'zh'
   } catch {
     return 'zh'
   }
+}
+
+export function subscribeLang(listener) {
+  window.addEventListener('lightnote:lang-changed', listener)
+  return () => window.removeEventListener('lightnote:lang-changed', listener)
 }
 
 function pad(original, replacement) {
@@ -301,6 +331,8 @@ function translateString(str) {
   if (/^\((\d+)\s*条\)$/.test(key)) {
     return pad(str, key.replace(/^\((\d+)\s*条\)$/, '($1)'))
   }
+  const pending = key.match(/^(\d+) 条待上传$/)
+  if (pending) return pad(str, `${pending[1]} pending upload`)
   return null
 }
 
@@ -309,46 +341,35 @@ function processText(node, en) {
   if (parent) {
     const tag = parent.nodeName
     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT') return
-    if (parent.closest && parent.closest('[data-no-i18n], .notranslate, [translate="no"]')) return
+    if (parent.closest?.(ownContent)) return
   }
-  if (origText.has(node)) {
-    const original = origText.get(node)
-    if (en) {
-      const translated = translateString(original)
-      if (translated && node.nodeValue !== translated) {
-        node.nodeValue = translated
-      }
-    } else {
-      if (node.nodeValue !== original) node.nodeValue = original
-      origText.delete(node)
-    }
-    return
-  }
-  if (!en) return
   const current = node.nodeValue
-  const translated = translateString(current)
-  if (!translated) return
-  origText.set(node, current)
-  if (node.nodeValue !== translated) node.nodeValue = translated
+  const previous = origText.get(node)
+  const original = previous?.translated === current ? previous.original : current
+  const translated = (en && translateString(original)) || original
+  if (translated === original) origText.delete(node)
+  else origText.set(node, { original, translated })
+  if (current !== translated) node.nodeValue = translated
 }
 
 function processAttr(el, en) {
-  if (el.closest && el.closest('[data-no-i18n], .notranslate, [translate="no"]')) return
-  ;['placeholder', 'title', 'aria-label', 'alt'].forEach((attr) => {
-    if (!el.hasAttribute(attr)) return
-    let map = origAttr.get(el)
-    if (!map) {
-      map = new Map()
-      origAttr.set(el, map)
+  if (el.closest?.(ownContent)) return
+  const map = origAttr.get(el) ?? new Map()
+  for (const attr of attributes) {
+    const current = el.getAttribute(attr)
+    if (current === null) {
+      map.delete(attr)
+      continue
     }
-    if (!map.has(attr)) map.set(attr, el.getAttribute(attr) || '')
-    const original = map.get(attr) || ''
-    const translated = translateString(original)
-    const targetVal = en && translated ? translated : original
-    if (el.getAttribute(attr) !== targetVal) {
-      el.setAttribute(attr, targetVal)
-    }
-  })
+    const previous = map.get(attr)
+    const original = previous?.translated === current ? previous.original : current
+    const translated = (en && translateString(original)) || original
+    if (translated === original) map.delete(attr)
+    else map.set(attr, { original, translated })
+    if (current !== translated) el.setAttribute(attr, translated)
+  }
+  if (map.size) origAttr.set(el, map)
+  else origAttr.delete(el)
 }
 
 function walk(root, en) {
@@ -358,6 +379,7 @@ function walk(root, en) {
     return
   }
   if (root.nodeType !== 1 && root.nodeType !== 11) return
+  if (root.closest?.(ownContent)) return
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
   let n
   while ((n = walker.nextNode())) processText(n, en)
@@ -376,6 +398,7 @@ function applyAll() {
 if (typeof window !== 'undefined') {
   window.addEventListener('storage', (e) => {
     if (e.key === STORAGE_KEY && (e.newValue === 'zh' || e.newValue === 'en')) {
+      preference = e.newValue
       if (typeof document !== 'undefined') document.documentElement.lang = e.newValue === 'en' ? 'en' : 'zh-CN'
       applyAll()
       window.dispatchEvent(new CustomEvent('lightnote:lang-changed', { detail: e.newValue }))
@@ -384,6 +407,8 @@ if (typeof window !== 'undefined') {
 }
 
 export function setLang(lang) {
+  preference = lang === 'en' ? 'en' : 'zh'
+  lang = preference
   try {
     localStorage.setItem(STORAGE_KEY, lang)
   } catch {
@@ -403,10 +428,12 @@ function start() {
   const observer = new MutationObserver((mutations) => {
     const en = getLang() === 'en'
     for (const mutation of mutations) {
-      if (mutation.type === 'childList') mutation.addedNodes.forEach((node) => walk(node, en))
+      if (mutation.type === 'childList') mutation.addedNodes.forEach(node => walk(node, en))
+      else if (mutation.type === 'characterData') processText(mutation.target, en)
+      else processAttr(mutation.target, en)
     }
   })
-  observer.observe(document.body, { childList: true, subtree: true })
+  observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: attributes })
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start)

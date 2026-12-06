@@ -1,12 +1,19 @@
-import React, { useState, useEffect, useRef } from 'react'
+import React, { useState, useEffect, useRef, useCallback, useSyncExternalStore } from 'react'
 import { liveQuery } from 'dexie'
-import { NotesRepository } from './core/db/notesRepository'
-import { createNoteListLoader } from './core/db/noteListLoader'
-import { seedInitialData } from './core/db/database'
-import { syncService, subscribeSyncState, getSyncState } from './core/sync/syncService'
-import { noteDrafts } from './core/sync/noteDrafts'
+import { createNotesRepository } from './core/db/notesRepository'
+import { createNoteListLoader, noteQuery } from './core/db/noteListLoader'
+import { asNoteSummary } from './core/db/noteIndex'
+import { db as localDatabase, databaseForAccount, seedInitialData } from './core/db/database'
+import { exportBackup, getStoredAttachment, importBackup, isBackupArchive } from './core/db/backup'
+import { copyDeviceNotes } from './core/db/copyNotes'
+import { syncService, subscribeSyncState } from './core/sync/syncService'
+import { draftsFor } from './core/sync/noteDrafts'
+import { visibleSyncState } from './core/sync/syncStatus'
+import { downloadImageBlob } from './core/sync/imageDownload'
+import { getLang, setLang, subscribeLang } from './i18n'
 import { patchNote, withEditorContent } from './core/noteContent'
 import { useResponsive } from './hooks/useResponsive'
+import { useTheme } from './hooks/useTheme'
 import { useBackButton } from './hooks/useBackButton'
 import { Sidebar } from './components/layout/Sidebar'
 import { NoteList } from './components/layout/NoteList'
@@ -15,6 +22,7 @@ import { PhoneNoteList } from './components/phone/PhoneNoteList'
 import { PhoneMenu } from './components/phone/PhoneMenu'
 import { HistoryModal } from './components/modals/HistoryModal'
 import { SettingsModal } from './components/modals/SettingsModal'
+import { CopyNotesDialog, UploadIssuesDialog } from './components/modals/NoteOperationDialogs'
 import { loginWithGoogle, logoutFirebase, subscribeAuth } from './core/auth/firebaseAuth'
 import { Capacitor } from '@capacitor/core'
 
@@ -38,7 +46,36 @@ function writeStoredJson(key, value) {
 }
 
 export function App() {
+  const [currentUser, setCurrentUser] = useState(undefined)
+  const [showLocal, setShowLocal] = useState(false)
+  const authUser = useRef()
+  const appearance = useTheme()
+
+  useEffect(() => subscribeAuth(user => {
+    if (authUser.current?.uid !== user?.uid) {
+      syncService.setUser(null)
+      setShowLocal(false)
+    }
+    authUser.current = user
+    setCurrentUser(user)
+  }), [])
+
+  if (currentUser === undefined) return <div className="p-4 text-sm text-muted" role="status">正在加载笔记…</div>
+  const accountDatabase = databaseForAccount(currentUser?.uid)
+  const database = showLocal ? localDatabase : accountDatabase
+  return (
+    <NoteWorkspace key={JSON.stringify([currentUser?.uid, database.name])} currentUser={currentUser}
+      database={database} accountDatabase={accountDatabase} appearance={appearance}
+      onToggleWorkspace={() => setShowLocal(value => !value)} />
+  )
+}
+
+function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onToggleWorkspace }) {
   const { isMobile, isTablet, isDesktop } = useResponsive()
+  const [NotesRepository] = useState(() => createNotesRepository(database))
+  const noteDrafts = draftsFor(database)
+  const localWorkspace = database === localDatabase
+  const resolveStoredAttachment = useCallback(src => getStoredAttachment(database, src), [database])
   
   // App state
   const [notebooks, setNotebooks] = useState([])
@@ -56,15 +93,18 @@ export function App() {
   })
   const [saveStatus, setSaveStatus] = useState('saved')
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
-  const [currentUser, setCurrentUser] = useState(null)
-  const [syncStatus, setSyncStatus] = useState(() => syncService.getSyncState())
+  const [copyIds, setCopyIds] = useState(null)
+  const [uploadIssuesOpen, setUploadIssuesOpen] = useState(false)
+  const [remoteSyncState, setRemoteSyncState] = useState(() => syncService.getSyncState())
+  const [pendingCount, setPendingCount] = useState(0)
+  const [ready, setReady] = useState(false)
+  const [hasMoreNotes, setHasMoreNotes] = useState(false)
+  const language = useSyncExternalStore(subscribeLang, getLang)
+  const syncStatus = { ...visibleSyncState(remoteSyncState, saveStatus, pendingCount, !localWorkspace), language }
+  const onCopyToAccount = localWorkspace && currentUser ? setCopyIds : undefined
   const [shouldFocusEditor, setShouldFocusEditor] = useState(false)
   
-  // Theme state
-  const [theme, setTheme] = useState(() => {
-    return localStorage.getItem('lightnote_theme') || 
-      (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
-  })
+  const { theme, preference: themePreference, changeTheme, toggleTheme, systemTheme } = appearance
 
   // Mobile navigation state
   const [mobileView, setMobileView] = useState('list') // 'list' | 'detail'
@@ -88,62 +128,35 @@ export function App() {
   }, [isMobile, activeNote])
 
   const viewRef = useRef(null)
+  const activeRef = useRef(null)
+  const selection = useRef(0)
+  activeRef.current = activeNote
   viewRef.current = { currentNotebookId, currentView, searchQuery, isMobile, noteSort }
   const noteListLoaderRef = useRef(null)
   if (!noteListLoaderRef.current) {
     noteListLoaderRef.current = createNoteListLoader({
       repository: NotesRepository, drafts: noteDrafts, getView: () => viewRef.current,
-      setNotes, setActiveNote,
+      getActiveNote: () => activeRef.current, setNotes, setActiveNote, setHasMore: setHasMoreNotes,
     })
   }
 
-  // Initialize theme class on document element & notify Android
   useEffect(() => {
-    const isDark = theme === 'dark'
-    if (isDark) {
-      document.documentElement.classList.add('dark')
-    } else {
-      document.documentElement.classList.remove('dark')
-    }
-    localStorage.setItem('lightnote_theme', theme)
-    try {
-      const meta = document.querySelector('meta[name="theme-color"]')
-      if (meta) meta.setAttribute('content', isDark ? '#101726' : '#F8FAFD')
-      window.AndroidTheme?.setDark(isDark)
-    } catch { /* ignore */ }
-  }, [theme])
-
-  // System theme preference listener & cross-tab sync
-  useEffect(() => {
-    const mq = window.matchMedia('(prefers-color-scheme: dark)')
-    const onSchemeChange = (e) => {
-      const stored = localStorage.getItem('lightnote_theme')
-      if (!stored || stored === 'system') {
-        setTheme(e.matches ? 'dark' : 'light')
-      }
-    }
-    mq.addEventListener?.('change', onSchemeChange)
-
-    const onStorage = (e) => {
-      if (e.key === 'lightnote_theme' && (e.newValue === 'light' || e.newValue === 'dark')) {
-        setTheme(e.newValue)
-      }
-    }
-    window.addEventListener('storage', onStorage)
-
-    return () => {
-      mq.removeEventListener?.('change', onSchemeChange)
-      window.removeEventListener('storage', onStorage)
-    }
-  }, [])
-
-  // Initialize database and load notebooks/notes
-  useEffect(() => {
+    let disposed = false
     async function init() {
-      await seedInitialData()
+      await noteDrafts.recover(draft => NotesRepository.recoverDraft(draft))
+      await seedInitialData(database)
+      if (disposed) return
       await refreshData()
+      if (disposed) return
+      setReady(true)
+      if (!localWorkspace) syncService.setUser(currentUser, () => {
+        if (!disposed) refreshData().catch(error => console.warn('Refresh failed:', error))
+      }, database)
     }
-    init()
+    init().catch(error => {
+      if (!disposed) setSaveStatus('error')
+      console.warn('Unable to open the notebook data:', error)
+    })
 
     const notebookCountsSubscription = liveQuery(() => NotesRepository.getNotebookCounts())
       .subscribe({
@@ -151,38 +164,41 @@ export function App() {
         error: err => console.warn('Notebook counts could not be loaded:', err),
       })
 
-    // Subscribe to Firebase Google Auth state
-    const unsubscribeAuth = subscribeAuth(user => {
-      setCurrentUser(user)
-      syncService.setUser(user, () => refreshData())
-    })
-
-    const unsubscribeSync = subscribeSyncState(status => {
-      setSyncStatus(status)
-    })
+    const outbox = !localWorkspace ? liveQuery(() => database.sync_outbox.count()).subscribe({
+      next: setPendingCount,
+      error: error => console.warn('Outbox count could not be loaded:', error),
+    }) : null
+    const unsubscribeSync = subscribeSyncState(setRemoteSyncState)
     const unsubscribeDrafts = noteDrafts.subscribe(setSaveStatus)
+    const flushDrafts = () => noteDrafts.flushAll().catch(error => console.warn('Draft flush failed:', error))
+    const onVisibility = () => { if (document.visibilityState === 'hidden') flushDrafts() }
     const resumeOnlineSync = () => {
-      if (syncService.currentUser) syncService.syncNow().catch(err => console.warn('Online sync retry failed:', err))
+      if (!localWorkspace && syncService.currentDatabase === database) {
+        syncService.syncNow().catch(error => console.warn('Online sync retry failed:', error))
+      }
     }
+    document.addEventListener('visibilitychange', onVisibility)
+    window.addEventListener('pagehide', flushDrafts)
     window.addEventListener('online', resumeOnlineSync)
 
     return () => {
+      disposed = true
       notebookCountsSubscription.unsubscribe()
-      unsubscribeAuth()
+      outbox?.unsubscribe()
       unsubscribeSync()
       unsubscribeDrafts()
+      document.removeEventListener('visibilitychange', onVisibility)
+      window.removeEventListener('pagehide', flushDrafts)
       window.removeEventListener('online', resumeOnlineSync)
-      noteDrafts.flushAll().catch(err => console.warn('Final save failed:', err))
-      syncService.stopRealtimeSync()
+      if (!localWorkspace && syncService.currentDatabase === database) syncService.setUser(null)
+      flushDrafts()
     }
   }, [])
 
   // Direct Google Login (via native Credential Manager on Android, popup on Web)
   async function handleGoogleLogin() {
     try {
-      const user = await loginWithGoogle()
-      setCurrentUser(user)
-      syncService.setUser(user, () => refreshData())
+      await loginWithGoogle()
     } catch (err) {
       if (err.code !== 'auth/popup-closed-by-user' && err.code !== 'SIGN_IN_CANCELLED') {
         const friendlyMessages = {
@@ -200,9 +216,8 @@ export function App() {
 
   // Logout
   async function handleLogout() {
+    await noteDrafts.flushAll().catch(error => console.warn('Draft flush failed:', error))
     await logoutFirebase()
-    setCurrentUser(null)
-    syncService.setUser(null)
   }
 
   // Manual trigger sync
@@ -213,17 +228,68 @@ export function App() {
         await handleGoogleLogin()
         return
       }
-      await syncService.syncNow(currentUser, () => refreshData())
+      if (!localWorkspace && ready) await syncService.syncNow(currentUser, () => refreshData())
       await refreshData()
     } catch (err) {
       console.warn('Manual sync failed:', err)
     }
   }
 
+  async function handleExportBackup() {
+    await Promise.all([...noteDrafts.writing.values()])
+    return exportBackup(database, {
+      owner: currentUser?.uid,
+      fetchAttachment: async src => {
+        if (localWorkspace || syncService.currentDatabase !== database) return null
+        const url = await syncService.resolveDownloadUrl(src, currentUser)
+        return url === src ? null : downloadImageBlob(url)
+      },
+    })
+  }
+
+  async function handleImportBackup(file) {
+    const complete = await isBackupArchive(file)
+    const destination = complete ? localDatabase : database
+    await draftsFor(destination).flushAll()
+    const result = await importBackup(file, destination)
+    if (complete) {
+      const repo = createNotesRepository(destination)
+      await draftsFor(destination).recover(draft => repo.recoverDraft(draft))
+    }
+    if (destination === database) await refreshData()
+    return { ...result, restoredToDevice: complete }
+  }
+
+  async function handleCopyToAccount(notebookId) {
+    await noteDrafts.flushAll()
+    return copyDeviceNotes({
+      source: database, target: accountDatabase, ids: copyIds, notebookId, owner: currentUser.uid,
+      fetchAttachment: async src => {
+        const url = await syncService.resolveOwnedAttachmentUrl(src, currentUser.uid, database)
+        return url === src ? null : downloadImageBlob(url)
+      },
+    })
+  }
+
+  function locateUpload(issue) {
+    setUploadIssuesOpen(false)
+    if (issue.entityType === 'note') handleSelectNote(issue.entityId)
+    else {
+      setMobileView('list')
+      setCurrentNotebookId(issue.entityId)
+      setCurrentView('all')
+      setSearchQuery('')
+    }
+  }
+
   // Reload notes when view, notebook, or search query changes
   useEffect(() => {
-    loadNotes()
-  }, [currentNotebookId, currentView, searchQuery, noteSort])
+    if (!ready) return
+    const timer = setTimeout(() => {
+      loadNotes().catch(error => console.warn('Notes could not be loaded:', error))
+    }, searchQuery ? 140 : 0)
+    return () => clearTimeout(timer)
+  }, [ready, currentNotebookId, currentView, searchQuery, noteSort])
 
   async function refreshData() {
     const nbs = await NotesRepository.getAllNotebooks()
@@ -236,10 +302,20 @@ export function App() {
   }
 
   // Handle Note Selection
-  function handleSelectNote(id) {
-    const found = notes.find(n => n.id === id)
+  function loadMoreNotes() {
+    noteListLoaderRef.current(true).catch(error => console.warn('More notes could not be loaded:', error))
+  }
+
+  async function handleSelectNote(id) {
+    const request = ++selection.current
+    const view = viewRef.current
+    const stored = await NotesRepository.getNoteById(id)
+    if (request !== selection.current || view.currentView !== viewRef.current.currentView ||
+        view.currentNotebookId !== viewRef.current.currentNotebookId) return
+    const found = noteDrafts.get(id) ?? stored
     if (found) {
-      setActiveNote(noteDrafts.get(id) || found)
+      activeRef.current = found
+      setActiveNote(found)
       setMobileView('detail')
     }
   }
@@ -254,7 +330,8 @@ export function App() {
       bodyText: '',
     })
 
-    setNotes(prev => [newNote, ...prev])
+    if (!searchQuery && currentView !== 'trash') setNotes(prev => [asNoteSummary(newNote), ...prev])
+    activeRef.current = newNote
     setActiveNote(newNote)
     setShouldFocusEditor(true)
     setMobileView('detail')
@@ -265,7 +342,7 @@ export function App() {
     if (!activeNote) return
     const updated = patchNote(activeNote, { title: newTitle })
     setActiveNote(updated)
-    setNotes(prev => prev.map(n => n.id === updated.id ? updated : n))
+    setNotes(prev => prev.map(n => n.id === updated.id ? asNoteSummary(updated) : n))
     triggerAutoSave(updated)
   }
 
@@ -274,7 +351,7 @@ export function App() {
     if (!activeNote) return
     const updated = withEditorContent(activeNote, snapshot)
     setActiveNote(updated)
-    setNotes(prev => prev.map(n => n.id === updated.id ? updated : n))
+    setNotes(prev => prev.map(n => n.id === updated.id ? asNoteSummary(updated) : n))
     triggerAutoSave(updated)
   }
 
@@ -382,7 +459,8 @@ export function App() {
   // Create Notebook
   async function handleCreateNotebook(name) {
     const nb = await NotesRepository.createNotebook(name)
-    setNotebooks(prev => [...prev, nb])
+    if (!nb) return
+    setNotebooks(await NotesRepository.getAllNotebooks())
     setCurrentNotebookId(nb.id)
     setCurrentView('all')
   }
@@ -413,7 +491,7 @@ export function App() {
       const isInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable || target.closest?.('.ProseMirror'))
       if (!isInput && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'd' || e.key === 'D')) {
         e.preventDefault()
-        setTheme(t => (t === 'dark' ? 'light' : 'dark'))
+        toggleTheme()
       }
       if (!isInput && !e.ctrlKey && !e.altKey && !e.metaKey && (e.key === 'l' || e.key === 'L')) {
         e.preventDefault()
@@ -424,9 +502,10 @@ export function App() {
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [activeNote, notebooks, currentNotebookId])
+  }, [activeNote, notebooks, currentNotebookId, theme, systemTheme])
 
   const currentNotebookName = notebooks.find(n => n.id === currentNotebookId)?.name
+    ?? (localWorkspace && currentUser && currentView === 'all' ? '本机笔记' : undefined)
 
   return (
     <div className={`lightnote-app flex h-full w-full overflow-hidden font-sans ${isMobile ? 'phone-ui' : 'bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100'}`}>
@@ -449,12 +528,15 @@ export function App() {
                 onCreateNote={handleCreateNote}
                 onOpenSettings={() => setIsSettingsOpen(true)}
                 currentUser={currentUser}
+                localWorkspace={localWorkspace}
+                onToggleWorkspace={onToggleWorkspace}
                 onLoginGoogle={handleGoogleLogin}
                 onLogout={handleLogout}
                 theme={theme}
-                onToggleTheme={() => setTheme(t => t === 'dark' ? 'light' : 'dark')}
+                onToggleTheme={toggleTheme}
                 isMobile={false}
                 syncStatus={syncStatus}
+                onOpenSyncIssues={() => setUploadIssuesOpen(true)}
                 onSync={handleManualSync}
               />
             </div>
@@ -463,7 +545,10 @@ export function App() {
             <div className={`${isTablet ? 'w-80' : 'w-[360px]'} shrink-0 h-full`}>
               <NoteList
                 notes={notes}
+                hasMore={hasMoreNotes}
+                onLoadMore={loadMoreNotes}
                 syncStatus={syncStatus}
+                onOpenSyncIssues={() => setUploadIssuesOpen(true)}
                 onSync={handleManualSync}
                 activeNoteId={activeNote?.id}
                 onSelectNote={handleSelectNote}
@@ -477,8 +562,10 @@ export function App() {
                 currentNotebookName={currentNotebookName}
                 notebooks={notebooks}
                 currentNotebookId={currentNotebookId}
+                currentView={currentView}
                 onSoftDelete={handleSoftDelete}
                 onOpenHistory={handleOpenHistory}
+                onCopyToAccount={onCopyToAccount}
                 onOpenSidebar={() => setIsSidebarOpen(true)}
                 isMobile={isTablet}
                 isTablet={isTablet}
@@ -489,6 +576,8 @@ export function App() {
             <div className="flex-1 min-w-0 h-full overflow-hidden">
               <NoteDetail
                 note={activeNote}
+                syncStatus={syncStatus}
+                resolveStoredAttachment={resolveStoredAttachment}
                 onBackMobile={() => setMobileView('list')}
                 onUpdateTitle={handleUpdateTitle}
                 onUpdateContent={handleUpdateContent}
@@ -522,11 +611,16 @@ export function App() {
                 density={noteDensity}
                 onDensityChange={value => { setNoteDensity(value); writeStoredJson('lightnote.noteDensity', value) }}
                 theme={theme}
-                onToggleTheme={() => setTheme(t => t === 'dark' ? 'light' : 'dark')}
+                onToggleTheme={toggleTheme}
                 currentUser={currentUser}
+                localWorkspace={localWorkspace}
+                onToggleWorkspace={onToggleWorkspace}
                 onLoginGoogle={handleGoogleLogin}
                 onLogout={handleLogout}
-                onDataImported={refreshData}
+                onExportBackup={handleExportBackup}
+                onImportBackup={handleImportBackup}
+                database={database}
+                cacheDatabase={accountDatabase}
                 onClose={() => setIsSidebarOpen(false)}
               />
             )}
@@ -553,13 +647,16 @@ export function App() {
                     onCreateNote={handleCreateNote}
                     onOpenSettings={() => setIsSettingsOpen(true)}
                     currentUser={currentUser}
+                    localWorkspace={localWorkspace}
+                    onToggleWorkspace={onToggleWorkspace}
                     onLoginGoogle={handleGoogleLogin}
                     onLogout={handleLogout}
                     theme={theme}
-                    onToggleTheme={() => setTheme(t => t === 'dark' ? 'light' : 'dark')}
+                    onToggleTheme={toggleTheme}
                     onCloseMobile={() => setIsSidebarOpen(false)}
                     isMobile={true}
                     syncStatus={syncStatus}
+                    onOpenSyncIssues={() => setUploadIssuesOpen(true)}
                     onSync={handleManualSync}
                   />
                 </div>
@@ -571,6 +668,9 @@ export function App() {
               <div className={mobileView === 'list' ? 'relative w-full h-full flex flex-col' : 'absolute inset-0 invisible pointer-events-none flex flex-col'}>
                 <PhoneNoteList
                   notes={notes}
+                  hasMore={hasMoreNotes}
+                  onLoadMore={loadMoreNotes}
+                  getAllIds={() => NotesRepository.getAllNoteIds(noteQuery(viewRef.current))}
                   notebooks={notebooks}
                   currentNotebookId={currentNotebookId}
                   currentNotebookName={currentNotebookName}
@@ -581,6 +681,8 @@ export function App() {
                   onCreateNote={handleCreateNote}
                   onOpenMenu={() => setIsSidebarOpen(true)}
                   syncStatus={syncStatus}
+                  onOpenSyncIssues={() => setUploadIssuesOpen(true)}
+                  onCopyToAccount={onCopyToAccount}
                   onSync={handleManualSync}
                   sort={noteSort}
                   density={noteDensity}
@@ -600,6 +702,8 @@ export function App() {
               <div className="w-full h-full flex flex-col">
                 <NoteDetail
                   note={activeNote}
+                  syncStatus={syncStatus}
+                  resolveStoredAttachment={resolveStoredAttachment}
                   onUpdateTitle={handleUpdateTitle}
                   onUpdateContent={handleUpdateContent}
                   onBackMobile={() => setMobileView('list')}
@@ -622,6 +726,7 @@ export function App() {
       {historyNote && (
         <HistoryModal
           note={historyNote}
+          repository={NotesRepository}
           onClose={() => setHistoryNote(null)}
           onRestore={handleRestoreVersion}
         />
@@ -631,10 +736,21 @@ export function App() {
       <SettingsModal
         isOpen={isSettingsOpen}
         onClose={() => setIsSettingsOpen(false)}
-        theme={theme}
-        onChangeTheme={setTheme}
+        theme={themePreference}
+        systemTheme={systemTheme}
+        onChangeTheme={changeTheme}
+        database={database}
+        repository={NotesRepository}
+        onExportBackup={handleExportBackup}
+        onImportBackup={handleImportBackup}
         onDataImported={refreshData}
       />
+      {copyIds && <CopyNotesDialog database={accountDatabase} count={copyIds.length}
+        account={currentUser?.email || currentUser?.displayName} onCopy={handleCopyToAccount}
+        onOpenAccount={onToggleWorkspace} onClose={() => setCopyIds(null)} />}
+      {uploadIssuesOpen && <UploadIssuesDialog database={database} summary={syncStatus.error}
+        onRetry={id => syncService.retryQueuedUpload(id)} onLocate={locateUpload}
+        onClose={() => setUploadIssuesOpen(false)} />}
     </div>
   )
 }

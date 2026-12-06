@@ -1,7 +1,7 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { measurePreviewLines } from '../../core/previewLayout'
 
-export function PhoneNotePreview({ text, tag, renderText }) {
+export function PhoneNotePreview({ text, tag, renderText, hasUserText }) {
   const rootRef = useRef(null)
   const measureRef = useRef(null)
   const tagRef = useRef(null)
@@ -37,9 +37,9 @@ export function PhoneNotePreview({ text, tag, renderText }) {
 
   return (
     <div ref={rootRef} className={`phone-note-preview mt-1 text-[14px] text-muted leading-[1.4] ${tag ? 'has-tag' : ''} ${lines.single ? 'is-single' : ''}`}>
-      <span className="phone-preview-first">{renderText(lines.first || '\u00a0')}</span>
-      {!lines.single && <span className="phone-preview-last">{renderText(lines.second || '\u00a0')}</span>}
-      {tag && <span ref={tagRef} className="phone-preview-tag text-[11px] px-1.5 py-0.5 rounded-md bg-tint text-brand" title={tag}>{tag}</span>}
+      <span data-no-i18n={hasUserText ? 'true' : undefined} className="phone-preview-first">{renderText(lines.first || '\u00a0')}</span>
+      {!lines.single && <span data-no-i18n={hasUserText ? 'true' : undefined} className="phone-preview-last">{renderText(lines.second || '\u00a0')}</span>}
+      {tag && <span data-no-i18n="true" ref={tagRef} className="phone-preview-tag text-[11px] px-1.5 py-0.5 rounded-md bg-tint text-brand" title={tag}>{tag}</span>}
       <span ref={measureRef} className="phone-preview-measure" aria-hidden="true" />
       <span data-preview-font className="phone-preview-font" aria-hidden="true">M国</span>
     </div>

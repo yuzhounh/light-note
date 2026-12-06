@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react'
 import { X, Download, Monitor, Upload, Trash2, Sun, Moon, Database, Globe, Sliders } from 'lucide-react'
 import { db } from '../../core/db/database'
-import { importBackup } from '../../core/db/backup'
+import { exportBackup, importBackup } from '../../core/db/backup'
 import { NotesRepository } from '../../core/db/notesRepository'
 import { APP_DISPLAY_VERSION } from '../../core/version'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
@@ -19,8 +19,17 @@ export function SettingsModal({
   isOpen,
   onClose,
   theme,
+  systemTheme,
   onChangeTheme,
-  onDataImported
+  onDataImported,
+  onExportBackup = () => exportBackup(database),
+  onImportBackup = async file => {
+    const result = await importBackup(file, database)
+    onDataImported?.()
+    return result
+  },
+  database = db,
+  repository = NotesRepository,
 }) {
   const [activeTab, setActiveTab] = useState('general') // 'general' | 'data'
   const [markdownAutoFormat, setMarkdownAutoFormat] = useState(readMarkdownAutoFormat)
@@ -40,27 +49,12 @@ export function SettingsModal({
 
   if (!isOpen) return null
 
-  // Export all notebooks & notes as JSON
+  // Export the selected workspace as a portable archive.
   async function handleExport() {
     setIsExporting(true)
     try {
-      const notebooks = await db.notebooks.toArray()
-      const notes = await db.notes.toArray()
-      const backupData = {
-        version: '1.0',
-        exported_at: new Date().toISOString(),
-        notebooks,
-        notes,
-      }
-
-      const blob = new Blob([JSON.stringify(backupData, null, 2)], { type: 'application/json' })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `LightNote_Backup_${new Date().toISOString().slice(0, 10)}.json`
-      a.click()
-      URL.revokeObjectURL(url)
-      setMsg('导出成功！')
+      const saved = await onExportBackup()
+      setMsg(saved ? '完整备份已导出' : '已取消保存备份')
     } catch (e) {
       setMsg('导出失败：' + e.message)
     } finally {
@@ -68,16 +62,17 @@ export function SettingsModal({
     }
   }
 
-  // Import JSON backup
+  // Import a complete archive or a legacy JSON backup.
   async function handleImport(e) {
     const file = e.target.files?.[0]
     e.target.value = ''
     if (!file) return
 
     try {
-      const { notebooks, notes } = await importBackup(file)
-      setMsg(`导入成功：${notebooks} 个笔记本，${notes} 篇笔记。`)
-      onDataImported?.()
+      const { notebooks, notes, restoredToDevice, attachments } = await onImportBackup(file)
+      setMsg(restoredToDevice
+        ? `已恢复到本机笔记 · ${notes} 篇笔记，${attachments} 个附件。`
+        : `导入成功 · ${notebooks} 个笔记本，${notes} 篇笔记。`)
     } catch (err) {
       setMsg('导入失败：' + err.message)
     }
@@ -86,7 +81,7 @@ export function SettingsModal({
   // Clear Trash
   async function handleEmptyTrash() {
     if (confirm('确定清空回收站中的所有笔记吗？此操作无法撤销。')) {
-      await NotesRepository.emptyTrash()
+      await repository.emptyTrash()
       setMsg('回收站已清空。')
       if (onDataImported) onDataImported()
     }
@@ -233,7 +228,7 @@ export function SettingsModal({
                       <Monitor size={16} className={theme === 'system' ? 'text-zinc-800 dark:text-zinc-200 shrink-0' : 'text-zinc-400 shrink-0'} />
                       <div className="min-w-0">
                         <div className="font-medium text-xs truncate">跟随系统</div>
-                        <div className="text-[10px] text-zinc-400 truncate">自动匹配外观</div>
+                        <div className="text-[10px] text-zinc-400 truncate">{systemTheme === 'dark' ? '当前深色' : '当前浅色'}</div>
                       </div>
                     </button>
 
@@ -358,7 +353,7 @@ export function SettingsModal({
                 <div className="space-y-1.5 pt-1">
                   <div className="font-medium text-xs text-zinc-800 dark:text-zinc-200">本地数据备份</div>
                   <p className="text-zinc-500 text-[11px] leading-relaxed">
-                    导出为单个标准 JSON 格式，可随时还原或导入 Windows 桌面版。
+                    ZIP 包含历史版本、草稿和引用的附件，导入时恢复到本机笔记。旧 JSON 仍可导入当前笔记库。
                   </p>
                   <div className="flex flex-wrap gap-2 pt-1">
                     <button
@@ -367,13 +362,13 @@ export function SettingsModal({
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded-lg text-zinc-800 dark:text-zinc-200 transition cursor-pointer text-xs"
                     >
                       <Download size={14} />
-                      <span>导出全部笔记 (JSON)</span>
+                      <span>导出完整备份</span>
                     </button>
 
                     <label className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded-lg text-zinc-800 dark:text-zinc-200 transition cursor-pointer text-xs">
                       <Upload size={14} />
                       <span>导入备份文件</span>
-                      <input type="file" accept=".json" onChange={handleImport} className="hidden" />
+                      <input type="file" accept=".json,.zip,application/zip" onChange={handleImport} className="hidden" />
                     </label>
                   </div>
                 </div>

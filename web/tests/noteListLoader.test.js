@@ -7,7 +7,12 @@ function harness(getNotes) {
     noteSort: { by: 'updated', descending: true }, isMobile: false }, notes: [], active: null }
   const entries = new Map()
   const drafts = { generation: 0, get: id => entries.get(id) }
-  const load = createNoteListLoader({ repository: { getNotes }, drafts, getView: () => state.view,
+  const repository = {
+    getNotePage: async options => ({ notes: await getNotes(options), nextCursor: null }),
+    getNoteById: async id => ({ id }),
+  }
+  const load = createNoteListLoader({ repository, drafts, getView: () => state.view,
+    getActiveNote: () => state.active, setHasMore: () => {},
     setNotes: update => { state.notes = update(state.notes) },
     setActiveNote: update => { state.active = update(state.active) } })
   return { state, entries, drafts, load }
