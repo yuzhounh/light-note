@@ -2,7 +2,8 @@ import { Timestamp } from 'firebase/firestore'
 import { db as localDatabase } from '../db/database.js'
 
 export const SYNC_PAGE_SIZE = 200
-const PREFIX = 'lightnote-sync:cursor:v1:'
+// Reconcile cached copies once because older code could advance past a skipped server revision.
+const PREFIX = 'lightnote-sync:cursor:v2:'
 const OWNER = 'lightnote-sync:owner:v1'
 const EPOCH = 'lightnote-sync:epoch:v1'
 export const cursorKey = (uid, kind) => `${PREFIX}${encodeURIComponent(uid)}:${kind}`
@@ -11,17 +12,27 @@ export const deferredKey = (uid, kind, id) => `${deferredPrefix(uid)}${kind}:${e
 const zero = () => ({ seconds: 0, nanoseconds: 0, id: '' })
 const timestamp = cursor => new Timestamp(cursor.seconds, cursor.nanoseconds)
 
-export function documentCursor(record) {
+export function serverRevision(record) {
   const value = record.serverUpdatedAt
   return value && Number.isInteger(value.seconds) && Number.isInteger(value.nanoseconds)
-    ? { seconds: value.seconds, nanoseconds: value.nanoseconds, id: record.id } : null
+    ? { seconds: value.seconds, nanoseconds: value.nanoseconds } : null
+}
+
+export function documentCursor(record) {
+  const revision = serverRevision(record)
+  return revision ? { ...revision, id: record.id } : null
+}
+
+export function compareServerRevisions(left, right) {
+  if (!left || !right) return Number(Boolean(left)) - Number(Boolean(right))
+  return left.seconds - right.seconds || left.nanoseconds - right.nanoseconds
 }
 
 export function newestCursor(left, right) {
   if (!left) return right
   if (!right) return left
-  if (left.seconds !== right.seconds) return left.seconds > right.seconds ? left : right
-  if (left.nanoseconds !== right.nanoseconds) return left.nanoseconds > right.nanoseconds ? left : right
+  const order = compareServerRevisions(left, right)
+  if (order) return order > 0 ? left : right
   // Firestore document names use UTF-8 byte order, not the current UI locale.
   const a = new TextEncoder().encode(left.id), b = new TextEncoder().encode(right.id)
   for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== b[i]) return a[i] > b[i] ? left : right

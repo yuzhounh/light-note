@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Capacitor } from '@capacitor/core'
 import {
   X, Layers, Trash2, NotebookText, Settings, Plus, Check, ArrowUpDown, Rows3, Sun, Moon, Type, Download, Upload,
@@ -30,12 +30,13 @@ function Icon({ as: Component, className = '' }) {
 }
 
 // 行：最小高度 48dp，图标 22dp，选中行浅主色底
-function Row({ icon, label, sub, value, count, selected, onClick, trailing, danger, userLabel }) {
+function Row({ icon, label, sub, value, count, selected, onClick, trailing, danger, userLabel, disabled }) {
   return (
     <div className={`flex items-center rounded-2xl ${selected ? 'bg-tint' : ''}`}>
       <button
         type="button"
         onClick={onClick}
+        disabled={disabled}
         className={`phone-pressable flex-1 min-w-0 min-h-12 flex items-center gap-4 px-3 py-2 rounded-2xl text-left cursor-pointer ${
           selected ? 'text-brand' : danger ? 'text-rose-600 dark:text-rose-400' : 'text-ink'}`}
       >
@@ -95,6 +96,8 @@ export function PhoneMenu({
   const [lang, setLangState] = useState(getLang())
   const [cacheUsage, setCacheUsage] = useState(null)
   const [clearingCache, setClearingCache] = useState(false)
+  const [backupAction, setBackupAction] = useState(null)
+  const backupInProgress = useRef(false)
   const cacheOwner = Capacitor.getPlatform() === 'android' ? currentUser?.uid : null
 
   useEffect(() => {
@@ -174,22 +177,37 @@ export function PhoneMenu({
   }
 
   async function handleExport() {
-    try {
+    await runBackup('export', async () => {
       if (await onExportBackup()) showToast('完整备份已导出')
-    } catch (err) { showToast('导出失败：' + err.message) }
+    })
+  }
+
+  async function runBackup(action, perform) {
+    if (backupInProgress.current) return
+    backupInProgress.current = true
+    setBackupAction(action)
+    try {
+      await perform()
+    } catch (err) {
+      showToast((action === 'export' ? '导出失败：' : '导入失败：') + err.message)
+    } finally {
+      backupInProgress.current = false
+      setBackupAction(null)
+    }
   }
 
   async function handleImport(event) {
     const file = event.target.files?.[0]
     event.target.value = ''
     if (!file) return
-    try {
+    await runBackup('import', async () => {
       const result = await onImportBackup(file)
-      showToast(result.restoredToDevice ? `已恢复到本机笔记 · ${result.notes} 篇`
-        : `已导入 ${result.notebooks} 个笔记本、${result.notes} 篇笔记`)
-    } catch (err) {
-      showToast('导入失败：' + err.message)
-    }
+      if (result.cancelled) return
+      const message = result.restoredToDevice ? `已恢复到本机笔记 · ${result.notes} 篇`
+        : `已导入 ${result.notebooks} 个笔记本、${result.notes} 篇笔记`
+      showToast(message + (result.copies ? ` · ${result.copies} 篇恢复副本` : '')
+        + (result.draftRecoveryPending ? ' · 草稿待恢复' : ''))
+    })
   }
 
   function toggleMarkdownAuto() {
@@ -272,11 +290,13 @@ export function PhoneMenu({
 
         <Divider />
 
-        <Row icon={Download} label="导出完整备份" onClick={handleExport} />
+        <Row icon={Download} label={backupAction === 'export' ? '正在导出备份…' : '导出完整备份'}
+          onClick={handleExport} disabled={Boolean(backupAction)} />
         <label className="phone-pressable min-h-12 flex items-center gap-4 px-3 py-2 rounded-2xl cursor-pointer text-ink">
           <Icon as={Upload} className="text-muted" />
-          <span className="flex-1 min-w-0 text-[15px]">导入备份</span>
-          <input type="file" accept=".json,.zip,application/zip" onChange={handleImport} className="hidden" />
+          <span className="flex-1 min-w-0 text-[15px]">{backupAction === 'import' ? '正在恢复备份…' : '导入备份'}</span>
+          <input type="file" accept=".json,.zip,application/zip" onChange={handleImport}
+            disabled={Boolean(backupAction)} className="hidden" />
         </label>
 
         {cacheOwner && (

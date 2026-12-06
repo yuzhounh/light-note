@@ -179,12 +179,41 @@ test('backup import invalidates the frontier without exporting or deleting user 
   const remote = cloud(t, [note('n', 1000)])
   await syncService.syncNow()
   const restored = { ...(await db.notes.get('n')), title: 'Restored older version', updated_at: '2025-01-01T00:00:00Z' }
-  await importBackup({ text: async () => JSON.stringify({ notebooks: [], notes: [restored] }) })
-  assert.equal((await db.notes.get('n')).title, restored.title)
+  const result = await importBackup({ text: async () => JSON.stringify({ notebooks: [], notes: [restored] }) })
+  assert.equal(result.copies, 1)
+  assert.equal((await db.notes.get('n')).title, 'n')
+  assert.equal(await db.notes.where('title').equals('Restored older version（恢复副本）').count(), 1)
   assert.equal(await db.settings.get(cursorKey('A', 'notes')), undefined)
   remote.requests.length = 0; await syncService.syncNow()
   assert.ok(remote.requests.some(r => r.collection === 'notes' && r.kind === 'bootstrap'))
   assert.equal((await db.notes.get('n')).title, 'n')
+  assert.equal(await db.notes.count(), 2)
+})
+
+test('reconciliation replays an old checkpoint and applies a newer server revision from a slower clock', async t => {
+  const record = note('n', 2000, { updatedAt: old, deletedAt: old })
+  const remote = cloud(t, [record])
+  remote.data.notebooks.set('book', { id: 'book', name: 'Cloud rename', createdAt: old, updatedAt: old,
+    serverUpdatedAt: new Timestamp(2000, 2) })
+  await db.notes.put({ id: 'n', title: 'Cached before the delete', updated_at: future })
+  await db.notebooks.put({ id: 'book', name: 'Cached name', updated_at: future })
+  await db.settings.bulkPut([
+    { key: 'lightnote-sync:owner:v1', value: 'A' },
+    { key: 'lightnote-sync:cursor:v1:A:notes', value: { epoch: 0, phase: 'delta', cursor: { seconds: 3999, nanoseconds: 0, id: 'z' } } },
+  ])
+
+  await syncService.syncNow()
+  assert.equal((await db.notes.get('n')).deleted_at, old)
+  assert.deepEqual((await db.notes.get('n')).server_revision, { seconds: 2000, nanoseconds: 0 })
+  assert.equal((await db.notebooks.get('book')).name, 'Cloud rename')
+  assert.ok(remote.requests.some(request => request.collection === 'notes' && request.kind === 'bootstrap'))
+
+  const notesWatch = remote.watches.findLast(watch => watch.target.kind === 'notes')
+  const booksWatch = remote.watches.findLast(watch => watch.target.kind === 'notebooks')
+  await notesWatch.callback(rowSnapshot([note('n', 2000, { title: 'Old active copy', updatedAt: future })]))
+  await booksWatch.callback(rowSnapshot([{ id: 'book', name: 'Old name', updatedAt: future, serverUpdatedAt: new Timestamp(2000, 1) }]))
+  assert.equal((await db.notes.get('n')).deleted_at, old)
+  assert.equal((await db.notebooks.get('book')).name, 'Cloud rename')
 })
 
 test('an invalid note in a backup rolls back its notebook and note writes', async t => {

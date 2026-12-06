@@ -1,5 +1,6 @@
 import { db } from '../db/database.js'
 import { downloadImageBlob } from './imageDownload.js'
+import { ATTACHMENT_URL_PREFIX } from './attachmentPaths.js'
 
 const scopes = new Map()
 const scopeKey = (database, owner) => JSON.stringify([database.name, owner])
@@ -17,6 +18,15 @@ export function releaseImageUrls() {
 
 function cacheTables(database) {
   return database === db ? [db.image_cache] : [database.image_cache, db.image_cache]
+}
+
+export async function getCachedImageBlob(src, owner, database = db) {
+  if (!owner || !src?.startsWith(ATTACHMENT_URL_PREFIX)) return null
+  for (const table of cacheTables(database)) {
+    const cached = await table.get(`${owner}:${src}`)
+    if (cached?.owner_uid === owner && cached.blob) return cached.blob
+  }
+  return null
 }
 
 export async function getImageCacheUsage(owner, database = db) {
@@ -39,7 +49,7 @@ export async function clearImageCache(owner, database = db) {
 }
 
 export async function cachedImageUrl(src, owner, resolveDownloadUrl, database = db) {
-  if (!owner || !src.startsWith('https://lightnote.attachments/')) return resolveDownloadUrl()
+  if (!owner || !src.startsWith(ATTACHMENT_URL_PREFIX)) return resolveDownloadUrl()
   const key = `${owner}:${src}`
   const scopeId = scopeKey(database, owner)
   if (!scopes.has(scopeId)) scopes.set(scopeId, { urls: new Map(), inFlight: new Map() })
@@ -49,14 +59,7 @@ export async function cachedImageUrl(src, owner, resolveDownloadUrl, database = 
   if (scope.inFlight.has(key)) return scope.inFlight.get(key)
 
   const job = (async () => {
-    let blob
-    for (const table of cacheTables(database)) {
-      const cached = await table.get(key)
-      if (cached?.owner_uid === owner && cached.blob) {
-        blob = cached.blob
-        break
-      }
-    }
+    let blob = await getCachedImageBlob(src, owner, database)
     let downloadUrl
     if (!blob) {
       downloadUrl = await resolveDownloadUrl()

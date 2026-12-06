@@ -145,6 +145,8 @@ const DICT = {
   '定位记录': 'Locate item',
   '重试上传': 'Retry upload',
   '导出完整备份': 'Export complete backup',
+  '正在导出备份…': 'Exporting backup…',
+  '正在恢复备份…': 'Restoring backup…',
   '加载更多笔记': 'Load more notes',
   '图片缓存': 'Image cache',
   '清理缓存': 'Clear cache',

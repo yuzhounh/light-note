@@ -4,7 +4,7 @@ import { createNotesRepository } from './core/db/notesRepository'
 import { createNoteListLoader, noteQuery } from './core/db/noteListLoader'
 import { asNoteSummary } from './core/db/noteIndex'
 import { db as localDatabase, databaseForAccount, seedInitialData } from './core/db/database'
-import { exportBackup, getStoredAttachment, importBackup, isBackupArchive } from './core/db/backup'
+import { exportBackup, getStoredAttachment, inspectBackupConflicts, readBackup, restoreBackup } from './core/db/backup'
 import { copyDeviceNotes } from './core/db/copyNotes'
 import { syncService, subscribeSyncState } from './core/sync/syncService'
 import { draftsFor } from './core/sync/noteDrafts'
@@ -75,7 +75,8 @@ function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onT
   const [NotesRepository] = useState(() => createNotesRepository(database))
   const noteDrafts = draftsFor(database)
   const localWorkspace = database === localDatabase
-  const resolveStoredAttachment = useCallback(src => getStoredAttachment(database, src), [database])
+  const owner = currentUser?.uid
+  const resolveStoredAttachment = useCallback(src => getStoredAttachment(database, src, owner), [database, owner])
   
   // App state
   const [notebooks, setNotebooks] = useState([])
@@ -143,7 +144,7 @@ function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onT
   useEffect(() => {
     let disposed = false
     async function init() {
-      await noteDrafts.recover(draft => NotesRepository.recoverDraft(draft))
+      await noteDrafts.recover((draft, options) => NotesRepository.recoverDraft(draft, options))
       await seedInitialData(database)
       if (disposed) return
       await refreshData()
@@ -237,37 +238,47 @@ function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onT
 
   async function handleExportBackup() {
     await Promise.all([...noteDrafts.writing.values()])
-    return exportBackup(database, {
-      owner: currentUser?.uid,
-      fetchAttachment: async src => {
-        if (localWorkspace || syncService.currentDatabase !== database) return null
-        const url = await syncService.resolveDownloadUrl(src, currentUser)
-        return url === src ? null : downloadImageBlob(url)
-      },
-    })
+    return exportBackup(database, { owner, fetchAttachment: fetchOwnedAttachment })
+  }
+
+  async function fetchOwnedAttachment(src) {
+    const url = await syncService.resolveOwnedAttachmentUrl(src, owner, database)
+    return url === src ? null : downloadImageBlob(url)
   }
 
   async function handleImportBackup(file) {
-    const complete = await isBackupArchive(file)
+    const backup = await readBackup(file)
+    const { complete } = backup
     const destination = complete ? localDatabase : database
     await draftsFor(destination).flushAll()
-    const result = await importBackup(file, destination)
+    const conflicts = await inspectBackupConflicts(destination, backup)
+    if (conflicts.length) {
+      const sample = conflicts.slice(0, 8).map(title => `• ${title.slice(0, 100)}`).join('\n')
+      const remaining = conflicts.length > 8 ? `\n另有 ${conflicts.length - 8} 篇` : ''
+      if (!window.confirm(`以下 ${conflicts.length} 篇笔记与当前内容不同，将保留当前笔记并恢复副本。\n\n${sample}${remaining}`)) {
+        return { cancelled: true }
+      }
+    }
+    const result = await restoreBackup(backup, destination)
+    let draftRecoveryPending = false
     if (complete) {
       const repo = createNotesRepository(destination)
-      await draftsFor(destination).recover(draft => repo.recoverDraft(draft))
+      try {
+        await draftsFor(destination).recover((draft, options) => repo.recoverDraft(draft, options))
+      } catch (error) {
+        draftRecoveryPending = true
+        console.warn('Restored drafts still await recovery:', error)
+      }
     }
     if (destination === database) await refreshData()
-    return { ...result, restoredToDevice: complete }
+    return { ...result, restoredToDevice: complete, draftRecoveryPending }
   }
 
   async function handleCopyToAccount(notebookId) {
     await noteDrafts.flushAll()
     return copyDeviceNotes({
-      source: database, target: accountDatabase, ids: copyIds, notebookId, owner: currentUser.uid,
-      fetchAttachment: async src => {
-        const url = await syncService.resolveOwnedAttachmentUrl(src, currentUser.uid, database)
-        return url === src ? null : downloadImageBlob(url)
-      },
+      source: database, target: accountDatabase, ids: copyIds, notebookId, owner,
+      fetchAttachment: fetchOwnedAttachment,
     })
   }
 

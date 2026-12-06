@@ -1,5 +1,5 @@
 import Dexie from 'dexie'
-import { draftsFor, noteDrafts, registerDrafts } from '../sync/noteDrafts.js'
+import { draftNoteId, draftsFor, noteDrafts, registerDrafts } from '../sync/noteDrafts.js'
 import { normalizeAttachmentPath } from '../sync/attachmentPaths.js'
 import { NOTE_INDEXES, noteIndexFields } from './noteIndex.js'
 
@@ -44,6 +44,13 @@ export class LightNoteDatabase extends Dexie {
       Object.assign(note, noteIndexFields(note))
     }))
     this.version(7).stores({ backup_files: 'path' })
+    this.version(8).stores({ editor_drafts: 'id, note_id' }).upgrade(transaction =>
+      transaction.table('editor_drafts').toCollection().modify(draft => {
+        draft.note_id = draftNoteId(draft)
+      }))
+    this.editor_drafts.hook('creating', (_key, draft) => {
+      draft.note_id = draftNoteId(draft)
+    })
     this.notes.hook('creating', (_key, note) => {
       note.is_deleted = deletedFlag(note)
       Object.assign(note, noteIndexFields(note))

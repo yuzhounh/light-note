@@ -1,6 +1,7 @@
-import { ATTACHMENT_URL_PREFIX } from '../sync/attachmentPaths.js'
+import { ATTACHMENT_URL_PREFIX, attachmentPaths, remapAttachments } from '../sync/attachmentPaths.js'
 import { queueOutbox } from '../sync/syncStore.js'
-import { attachmentPaths, blobDigest, remapAttachments } from './backupArchive.js'
+import { blobDigest } from './backupArchive.js'
+import { getStoredAttachment } from './backup.js'
 
 const IMAGE_EXTENSIONS = {
   'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif',
@@ -19,9 +20,7 @@ export async function copyDeviceNotes({ source, target, ids, notebookId, owner, 
   const assets = new Map()
   for (const path of attachmentPaths([...notes, ...history])) {
     const url = ATTACHMENT_URL_PREFIX + path
-    const saved = await source.backup_files.get(path)
-    const cached = owner ? await source.image_cache.get(`${owner}:${url}`) : null
-    const blob = saved?.blob ?? (cached?.owner_uid === owner ? cached?.blob : undefined) ?? await fetchAttachment?.(url)
+    const blob = await getStoredAttachment(source, url, owner) ?? await fetchAttachment?.(url)
     const extension = IMAGE_EXTENSIONS[blob?.type]
     if (!blob?.size || !extension || blob.size >= 20 * 1024 ** 2) {
       throw new Error('有附件暂不可上传。请先打开原笔记核对图片，再重试复制。')

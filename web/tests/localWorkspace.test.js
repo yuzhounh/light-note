@@ -5,6 +5,7 @@ import Dexie from 'dexie'
 import { LightNoteDatabase } from '../src/core/db/database.js'
 import { createNotesRepository } from '../src/core/db/notesRepository.js'
 import { draftsFor } from '../src/core/sync/noteDrafts.js'
+import { createCompleteBackup, importBackup } from '../src/core/db/backup.js'
 
 test('a draft committed before autosave is recovered after reopening the same local database', async t => {
   const database = new LightNoteDatabase('draft-recovery')
@@ -17,7 +18,7 @@ test('a draft committed before autosave is recovered after reopening the same lo
   clearTimeout(autosave.entries.get(note.id).timer)
   await autosave.writing.get(note.id)
   assert.equal((await database.notes.get(note.id)).title, 'Before')
-  assert.equal((await database.editor_drafts.get(note.id)).title, 'After closing')
+  assert.equal((await database.editor_drafts.where('note_id').equals(note.id).first()).title, 'After closing')
   database.close()
 
   const reopened = new LightNoteDatabase('draft-recovery')
@@ -28,6 +29,40 @@ test('a draft committed before autosave is recovered after reopening the same lo
   assert.equal((await reopened.notes.get(note.id)).body_text, 'recovered')
   assert.equal(await reopened.editor_drafts.count(), 0)
   assert.equal(await reopened.sync_outbox.count(), 1)
+})
+
+test('two editor tabs keep independent drafts in the shared database and in a complete backup', async t => {
+  const first = new LightNoteDatabase('draft-two-editors')
+  const second = new LightNoteDatabase(first.name)
+  const restored = new LightNoteDatabase('draft-two-editors-restored')
+  t.after(async () => { first.close(); second.close(); await first.delete(); await restored.delete() })
+  const note = await createNotesRepository(first).createNote({ title: 'Shared note' })
+  const writeDraft = async (database, text) => {
+    const controller = draftsFor(database)
+    controller.schedule({ ...note, title: text, body_text: text }, () => {
+      throw new Error('test must exercise recovery before autosave')
+    })
+    clearTimeout(controller.entries.get(note.id).timer)
+    await controller.writing.get(note.id)
+  }
+  await writeDraft(first, 'Unsaved edit in the first tab')
+  await writeDraft(second, 'Unsaved edit in the second tab')
+  const rows = await first.editor_drafts.where('note_id').equals(note.id).toArray()
+  assert.equal(rows.length, 2)
+  const { drafts } = await importBackup(await createCompleteBackup(first), restored)
+  assert.equal(drafts, 2)
+  assert.equal(await restored.editor_drafts.where('note_id').equals(note.id).count(), 2)
+  const repository = createNotesRepository(restored)
+  await draftsFor(restored).recover((draft, options) => repository.recoverDraft(draft, options))
+  const current = (await restored.notes.get(note.id)).body_text
+  const recovered = (await repository.getNoteVersions(note.id)).filter(entry => entry.is_conflict)
+  assert.deepEqual(new Set([current, ...recovered.map(entry => entry.body_text)]),
+    new Set(['Unsaved edit in the first tab', 'Unsaved edit in the second tab']))
+  assert.equal(recovered.length, 1)
+  assert.equal(await restored.editor_drafts.count(), 0)
+
+  await draftsFor(first).discard(note.id)
+  assert.equal((await first.editor_drafts.where('note_id').equals(note.id).first()).title, 'Unsaved edit in the second tab')
 })
 
 test('a prior IndexedDB schema upgrades in place and adds exact substring search', async t => {

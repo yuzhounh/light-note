@@ -69,10 +69,13 @@ export function SettingsModal({
     if (!file) return
 
     try {
-      const { notebooks, notes, restoredToDevice, attachments } = await onImportBackup(file)
-      setMsg(restoredToDevice
+      const { notebooks, notes, restoredToDevice, attachments, copies, cancelled, draftRecoveryPending } = await onImportBackup(file)
+      if (cancelled) return
+      const message = restoredToDevice
         ? `已恢复到本机笔记 · ${notes} 篇笔记，${attachments} 个附件。`
-        : `导入成功 · ${notebooks} 个笔记本，${notes} 篇笔记。`)
+        : `导入成功 · ${notebooks} 个笔记本，${notes} 篇笔记。`
+      setMsg(message + (copies ? ` ${copies} 篇另存为恢复副本。` : '')
+        + (draftRecoveryPending ? ' 已导入的草稿仍可重新打开后恢复。' : ''))
     } catch (err) {
       setMsg('导入失败：' + err.message)
     }
@@ -362,7 +365,7 @@ export function SettingsModal({
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded-lg text-zinc-800 dark:text-zinc-200 transition cursor-pointer text-xs"
                     >
                       <Download size={14} />
-                      <span>导出完整备份</span>
+                      <span>{isExporting ? '正在导出备份…' : '导出完整备份'}</span>
                     </button>
 
                     <label className="flex items-center gap-1.5 px-3 py-1.5 bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 rounded-lg text-zinc-800 dark:text-zinc-200 transition cursor-pointer text-xs">

@@ -64,6 +64,23 @@ public sealed class SidebarContextMenuTests
                 root.Measure(new Size(1180, 760));
                 root.Arrange(new Rect(0, 0, 1180, 760));
                 root.UpdateLayout();
+
+                ListBoxItem RealizeRow(object item)
+                {
+                    list.ScrollIntoView(item);
+                    Dispatcher.CurrentDispatcher.Invoke(() => { }, DispatcherPriority.ApplicationIdle);
+                    root.UpdateLayout();
+                    var row = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromItem(item));
+                    row.ApplyTemplate();
+                    var presenter = Assert.IsType<ContentPresenter>(FindChild<ContentPresenter>(row));
+                    presenter.ApplyTemplate();
+                    root.UpdateLayout();
+                    return row;
+                }
+
+                TextBlock GetLabel(ListBoxItem row, string label) =>
+                    Assert.IsType<TextBlock>(FindText(row, label));
+
                 Assert.Null(window.FindName("SidebarNewNoteButton"));
                 var newNoteButton = Assert.IsType<Button>(window.FindName("NoteListNewNoteButton"));
                 Assert.Equal(38, newNoteButton.ActualWidth);
@@ -115,7 +132,7 @@ public sealed class SidebarContextMenuTests
 
                 foreach (var item in vm.Notebooks)
                 {
-                    var row = Assert.IsType<ListBoxItem>(list.ItemContainerGenerator.ContainerFromItem(item));
+                    var row = RealizeRow(item);
                     Open(row, keyboard: true);
                     Assert.Same(row, opened!.PlacementTarget);
                     var headers = opened.Items.OfType<MenuItem>().Select(entry => entry.Header.ToString()).ToArray();
@@ -130,7 +147,8 @@ public sealed class SidebarContextMenuTests
                     Assert.True(MainWindow.GetIsSidebarContextTarget(row));
                     Close();
                     Assert.False(MainWindow.GetIsSidebarContextTarget(row));
-                    Open(FindText(row)!);
+                    row = RealizeRow(item);
+                    Open(GetLabel(row, item.DisplayName));
                     Assert.Same(row, opened!.PlacementTarget);
                     Close();
                 }
@@ -176,13 +194,24 @@ public sealed class SidebarContextMenuTests
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
-    private static TextBlock? FindText(DependencyObject root)
+    private static T? FindChild<T>(DependencyObject root) where T : DependencyObject
     {
         for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
         {
             var child = VisualTreeHelper.GetChild(root, index);
-            if (child is TextBlock text) return text;
-            if (FindText(child) is { } found) return found;
+            if (child is T found) return found;
+            if (FindChild<T>(child) is { } nested) return nested;
+        }
+        return null;
+    }
+
+    private static TextBlock? FindText(DependencyObject root, string label)
+    {
+        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
+        {
+            var child = VisualTreeHelper.GetChild(root, index);
+            if (child is TextBlock text && text.Text == label) return text;
+            if (FindText(child, label) is { } found) return found;
         }
         return null;
     }

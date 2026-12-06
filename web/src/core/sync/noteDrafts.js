@@ -1,3 +1,6 @@
+// Older backups used the note ID as the draft's primary key.
+export const draftNoteId = draft => draft.note_id ?? draft.id
+
 // Protect editor changes before the debounced IndexedDB write finishes.
 export class DraftAutosave {
   entries = new Map()
@@ -5,6 +8,7 @@ export class DraftAutosave {
   writing = new Map()
   listeners = new Set()
   generation = 0
+  #editorId
 
   get(id) { return this.entries.get(id)?.note }
   has(id) { return this.entries.has(id) }
@@ -24,14 +28,15 @@ export class DraftAutosave {
   schedule(note, save) {
     this.generation++
     clearTimeout(this.entries.get(note.id)?.timer)
-    const entry = { note, save, token: crypto.randomUUID(), capturedAt: Date.now() }
+    this.#editorId ??= crypto.randomUUID()
+    const entry = { note, save, token: crypto.randomUUID(), capturedAt: Date.now(), draftId: `${this.#editorId}:${note.id}` }
     this.entries.set(note.id, entry)
     if (this.database) {
       const previous = this.writing.get(note.id)
       entry.persisted = Promise.resolve(previous).catch(() => {}).then(async () => {
         if (this.entries.get(note.id) !== entry) return
         await this.database.editor_drafts.put({
-          id: note.id, token: entry.token, captured_at: entry.capturedAt,
+          id: entry.draftId, note_id: note.id, token: entry.token, captured_at: entry.capturedAt,
           base_updated_at: note.updated_at, title: note.title,
           body_html: note.body_html, body_text: note.body_text, body_json: note.body_json,
         })
@@ -66,7 +71,7 @@ export class DraftAutosave {
     const job = Promise.resolve().then(async () => {
       await entry.persisted?.catch(() => {})
       await entry.save(entry.note)
-      await this.removePersisted(id, entry.token)
+      await this.removePersisted(entry.draftId, entry.token)
     })
     this.saving.set(id, job)
     try {
@@ -95,7 +100,7 @@ export class DraftAutosave {
     this.entries.delete(id)
     if (entry?.persisted) {
       await entry.persisted.catch(() => {})
-      await this.removePersisted(id, entry.token)
+      await this.removePersisted(entry.draftId, entry.token)
     }
   }
 
@@ -110,9 +115,14 @@ export class DraftAutosave {
   async recover(save) {
     const database = this.database
     if (!database) return
-    for (const draft of await database.editor_drafts.toArray()) {
-      if (this.has(draft.id)) continue
-      await save(draft)
+    const drafts = await database.editor_drafts.toArray()
+    drafts.sort((a, b) => (b.captured_at ?? 0) - (a.captured_at ?? 0) || a.id.localeCompare(b.id))
+    const recovered = new Set()
+    for (const draft of drafts) {
+      const noteId = draftNoteId(draft)
+      if (this.has(noteId)) continue
+      const applied = await save(draft, { asConflict: recovered.has(noteId) })
+      if (applied !== false) recovered.add(noteId)
       await this.removePersisted(draft.id, draft.token)
     }
   }

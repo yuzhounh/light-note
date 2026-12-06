@@ -1,39 +1,15 @@
 import { Unzip, Zip, ZipPassThrough, strFromU8, strToU8 } from 'fflate'
-import { normalizeAttachmentPath } from '../sync/attachmentPaths.js'
+import { attachmentPaths, normalizeAttachmentPath } from '../sync/attachmentPaths.js'
 
 export const BACKUP_FORMAT = 'lightnote-backup'
 export const BACKUP_VERSION = 2
 const manifestEntry = 'manifest.json'
 const assetEntry = /^attachments\/[a-f0-9]{64}\.bin$/
-const attachmentSource = /(?:\b(?:src|href)\s*=\s*["']|"(?:src|href)"\s*:\s*")(https:\/\/lightnote\.attachments\/[^"'\s<>\\]+)/gi
-const attachmentHost = 'https://lightnote.attachments/'
 export const BACKUP_TABLES = ['notebooks', 'notes', 'tags', 'note_tags', 'note_versions', 'editor_drafts', 'attachments']
 
 export async function blobDigest(blob) {
   const digest = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer())
   return Array.from(new Uint8Array(digest), value => value.toString(16).padStart(2, '0')).join('')
-}
-
-export function attachmentPaths(records) {
-  const paths = new Set()
-  for (const record of records) {
-    for (const source of [record.body_html, record.body_json]) {
-      if (typeof source !== 'string') continue
-      for (const match of source.matchAll(attachmentSource)) {
-        const path = normalizeAttachmentPath(match[1].slice(attachmentHost.length))
-        if (path) paths.add(path)
-      }
-    }
-  }
-  return [...paths]
-}
-
-export function remapAttachments(record, paths) {
-  const replace = source => typeof source === 'string' ? source.replace(attachmentSource, (match, url) => {
-    const path = paths.get(normalizeAttachmentPath(url.slice(attachmentHost.length)))
-    return path ? match.replace(url, attachmentHost + path) : match
-  }) : source
-  return { body_html: replace(record.body_html), body_json: replace(record.body_json) }
 }
 
 export async function writeBackupArchive(tables, attachments) {

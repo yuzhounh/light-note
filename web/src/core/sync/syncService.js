@@ -22,7 +22,7 @@ import { ATTACHMENT_URL_PREFIX, findAttachmentCloudPath, normalizeAttachmentPath
 import { Capacitor } from '@capacitor/core'
 import { cachedImageUrl, releaseImageUrls } from './imageCache.js'
 import { cursorKey, deferredKey, deferredPrefix, deltaQuery, documentCursor, newestCursor,
-  prepareDownloadOwner, assertDownloadEpoch, pullCollection } from './syncCursor.js'
+  prepareDownloadOwner, assertDownloadEpoch, pullCollection, serverRevision, compareServerRevisions } from './syncCursor.js'
 
 const usesPersistentImageCache = Capacitor.getPlatform() === 'android'
 
@@ -111,6 +111,8 @@ export const syncService = {
   _pullFailures: 0,
   _listenCursors: new Map(),
   _getServices: getServices,
+  _getAuth: () => getAuth(initFirebase()),
+  _getDownloadURL: getDownloadURL,
   _uploadBytes: uploadBytes,
   _storageRef: ref,
   _firebase: { collection, getDocs, onSnapshot, query, where, orderBy, startAfter, limit, documentId, doc, runTransaction, writeBatch, getDoc: getDocFromServer },
@@ -164,7 +166,7 @@ export const syncService = {
       if (snapshotEpoch !== null && snapshotEpoch !== this._snapshotEpoch) throw new SyncCancelledError()
     }
     return db.transaction('rw', db.notes, db.notebooks, db.attachments, db.sync_outbox, db.settings,
-      db.note_versions, db.editor_drafts, async () => {
+      db.note_versions, db.editor_drafts, db.backup_files, async () => {
       assert()
       const result = await apply()
       // Roll back the whole local transaction if the account changed during a merge.
@@ -246,13 +248,15 @@ export const syncService = {
     else if (kind === 'notebooks') changed = await mergeRemoteNotebook(record, type, () => { blocked = true }, db)
     else if (kind === 'attachments' && type !== 'removed') {
       const previous = await db.attachments.get(record.sha256 || '')
+      const revision = serverRevision(record)
+      if (previous?.server_revision && compareServerRevisions(revision, previous.server_revision) <= 0) return false
       const fields = {
         id: record.id, sha256: record.sha256 || '', filename: record.filename || '',
         cloud_path: record.cloudPath || '', relative_path: normalizeAttachmentPath(record.relativePath),
         byte_size: record.size || 0, mime_type: record.mimeType || 'image/png',
         created_at: toIsoString(record.createdAt, previous?.created_at || new Date().toISOString()),
         updated_at: toIsoString(record.updatedAt, previous?.updated_at || null),
-        deleted_at: toIsoString(record.deletedAt, null)
+        deleted_at: toIsoString(record.deletedAt, null), server_revision: revision
       }
       if (!previous || Object.keys(fields).some(key => previous[key] !== fields[key])) {
         await db.attachments.put({ ...previous, ...fields }); changed = true
@@ -422,7 +426,7 @@ export const syncService = {
   },
 
   async _uploadRecord(user, entityType, id, record, session = this._session(user)) {
-    await this._uploadBatch(user, [{ entityType, id, record }], session)
+    return this._uploadBatch(user, [{ entityType, id, record }], session)
   },
 
   async _prepareCopiedImages(notes, session, firestore, storage) {
@@ -475,21 +479,24 @@ export const syncService = {
     const attachmentWrites = await this._prepareCopiedImages(notes, session, firestore, storage)
     for (let attempt = 0; attempt < 4; attempt++) {
       try {
-        await this._firebase.runTransaction(firestore, async transaction => {
+        return await this._firebase.runTransaction(firestore, async transaction => {
           this._assertCurrent(session)
-          const versions = await Promise.all(notes.map(async entry => {
+          const observed = await Promise.all(notes.map(async entry => {
             const snapshot = await transaction.get(entry.ref)
-            return snapshot.exists() ? findNoteConflict(entry.record, snapshot.data()) : null
+            const remote = snapshot.exists() ? snapshot.data() : null
+            return { id: entry.id, revision: remote ? serverRevision(remote) : null,
+              conflict: remote ? await findNoteConflict(entry.record, remote) : null }
           }))
           this._assertCurrent(session)
-          const unrecorded = versions.filter(version => version && !savedConflicts.has(version.id))
+          const unrecorded = observed.map(result => result.conflict)
+            .filter(version => version && !savedConflicts.has(version.id))
           if (unrecorded.length) throw new UnrecordedConflicts(unrecorded)
           for (const entry of documents) {
             transaction.set(entry.ref, buildSyncPayload(entry.entityType, entry.record), { merge: true })
           }
           for (const entry of attachmentWrites) transaction.set(entry.ref, entry.payload, { merge: true })
+          return new Map(observed.map(result => [result.id, result.revision]))
         })
-        return
       } catch (error) {
         if (!(error instanceof UnrecordedConflicts)) throw error
         await db.transaction('rw', db.note_versions, async () => {
@@ -590,12 +597,12 @@ export const syncService = {
 
   async resolveOwnedAttachmentUrl(src, uid, source) {
     if (!uid || !src?.startsWith(ATTACHMENT_URL_PREFIX)) return src
-    const auth = getAuth(initFirebase())
+    const auth = this._getAuth()
     if (auth.currentUser?.uid !== uid) return src
     const path = await findAttachmentCloudPath(source.attachments, src, uid)
     if (!path.startsWith(`users/${uid}/attachments/`) || auth.currentUser?.uid !== uid) return src
     const { storage } = this._getServices()
-    const url = await getDownloadURL(ref(storage, path))
+    const url = await this._getDownloadURL(this._storageRef(storage, path))
     return auth.currentUser?.uid === uid ? url : src
   },
 

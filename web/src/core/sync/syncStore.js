@@ -1,6 +1,8 @@
 import { db as localDatabase } from '../db/database.js'
 import { draftsFor } from './noteDrafts.js'
 import { noteFingerprint, preserveNoteConflict } from './noteConflicts.js'
+import { compareServerRevisions, serverRevision } from './syncCursor.js'
+import { removePurgedNoteFiles } from '../db/purgedNoteFiles.js'
 import Dexie from 'dexie'
 
 export function toIsoString(value, fallback = new Date().toISOString()) {
@@ -13,6 +15,7 @@ export function toIsoString(value, fallback = new Date().toISOString()) {
 // Queue lookups start from the entity_id index instead of scanning every queued item of a type.
 const queuedFor = (db, entityType, entityId) => db.sync_outbox.where('entity_id').equals(entityId)
   .and(item => item.entity_type === entityType)
+const draftsForNote = (db, id) => db.editor_drafts.where('note_id').equals(id)
 
 // A fresh queue ID is the acknowledgement token for this exact local change.
 export async function queueOutbox(entityType, entityId, action = 'upsert', db = localDatabase) {
@@ -30,7 +33,7 @@ export function purgedNote(id, now, local = {}) {
     body_html: '<p></p>', body_text: '', tags: [], is_pinned: 0, is_deleted: 1,
     created_at: local.created_at || now, updated_at: now,
     deleted_at: local.deleted_at || now, purged_at: now,
-    version: (local.version || 1) + 1
+    version: (local.version || 1) + 1, transfer_files: [],
   }
 }
 
@@ -38,19 +41,32 @@ export async function mergeRemoteNote(remote, type = 'modified', onBlocked = nul
   // Physical removal has no durable deletion event for an offline desktop.
   // Both clients propagate deletion through deletedAt/purgedAt instead.
   if (type === 'removed') return false
-  return db.transaction('rw', db.notes, db.sync_outbox, db.note_versions, db.editor_drafts, async () => {
+  return db.transaction('rw', db.notes, db.sync_outbox, db.note_versions, db.editor_drafts, db.backup_files, async () => {
     const local = await db.notes.get(remote.id)
+    const revision = serverRevision(remote)
+    if (local?.server_revision && compareServerRevisions(revision, local.server_revision) <= 0) return false
     const pending = await queuedFor(db, 'note', remote.id).count()
-    const draft = draftsFor(db).get(remote.id) ?? await db.editor_drafts.get(remote.id)
+    const draft = draftsFor(db).get(remote.id) ?? await draftsForNote(db, remote.id).first()
     if (pending || draft) {
       if (local) await preserveNoteConflict(db, draft ? { ...local, ...draft, sync_base_key: local.sync_base_key } : local, remote)
       onBlocked?.()
       return false
     }
     const updatedAt = toIsoString(remote.updatedAt)
-    if (local && new Date(local.updated_at) >= new Date(updatedAt)) return false
+    if (!revision && local && new Date(local.updated_at) >= new Date(updatedAt)) return false
     const deletedAt = toIsoString(remote.deletedAt, null)
     const purgedAt = toIsoString(remote.purgedAt, null)
+    const fingerprint = await Dexie.waitFor(noteFingerprint(remote))
+    if (revision && local && !local.server_revision && !deletedAt && !purgedAt && !remote.isDeleted && !local.is_deleted) {
+      const previous = await Dexie.waitFor(noteFingerprint(local))
+      if (previous !== fingerprint) {
+        await db.note_versions.put({
+          id: `reconcile:${local.id}:${previous}`, note_id: local.id, version: local.version,
+          title: local.title, body_html: local.body_html, body_text: local.body_text, body_json: local.body_json,
+          created_at: local.updated_at || updatedAt, is_conflict: true, source: 'reconcile',
+        })
+      }
+    }
     const record = {
       ...local, id: remote.id, notebook_id: remote.notebookId || null,
       title: remote.title || '', body_html: remote.bodyHtml || '',
@@ -60,7 +76,8 @@ export async function mergeRemoteNote(remote, type = 'modified', onBlocked = nul
       sort_order: Number(remote.sortOrder ?? 1),
       created_at: toIsoString(remote.createdAt), updated_at: updatedAt,
       deleted_at: deletedAt, purged_at: purgedAt, version: Number(remote.version || 1),
-      sync_base_key: await Dexie.waitFor(noteFingerprint(remote))
+      server_revision: revision,
+      sync_base_key: fingerprint
     }
     // Missing tags means unknown, not an instruction to clear desktop labels.
     if (Array.isArray(remote.tags)) record.tags = remote.tags
@@ -68,6 +85,7 @@ export async function mergeRemoteNote(remote, type = 'modified', onBlocked = nul
       updated_at: updatedAt, version: Number(remote.version || 1)
     })
     await db.notes.put(record)
+    if (purgedAt) await removePurgedNoteFiles(db, remote.id, local ? [local] : [])
     return true
   })
 }
@@ -76,16 +94,18 @@ export async function mergeRemoteNotebook(remote, type = 'modified', onBlocked =
   if (type === 'removed') return false
   return db.transaction('rw', db.notebooks, db.sync_outbox, async () => {
     const local = await db.notebooks.get(remote.id)
+    const revision = serverRevision(remote)
+    if (local?.server_revision && compareServerRevisions(revision, local.server_revision) <= 0) return false
     const pending = await queuedFor(db, 'notebook', remote.id).count()
     const updatedAt = toIsoString(remote.updatedAt)
     if (pending) { onBlocked?.(); return false }
-    if (local && new Date(local.updated_at) >= new Date(updatedAt)) return false
+    if (!revision && local && new Date(local.updated_at) >= new Date(updatedAt)) return false
     await db.notebooks.put({
       ...local, id: remote.id, name: remote.name || local?.name || '未命名笔记本',
       group_id: remote.groupId ?? local?.group_id ?? null,
       sort_order: Number(remote.sortOrder ?? local?.sort_order ?? 0),
       created_at: toIsoString(remote.createdAt), updated_at: updatedAt,
-      deleted_at: toIsoString(remote.deletedAt, null)
+      deleted_at: toIsoString(remote.deletedAt, null), server_revision: revision,
     })
     return true
   })
@@ -96,7 +116,7 @@ export async function prepareUpload(item, assertCurrent = () => {}, db = localDa
     assertCurrent()
     if (!await db.sync_outbox.get(item.id)) return null
     if (item.entity_type === 'note' &&
-      (draftsFor(db).has(item.entity_id) || await db.editor_drafts.get(item.entity_id))) return null
+      (draftsFor(db).has(item.entity_id) || await draftsForNote(db, item.entity_id).count())) return null
     const table = item.entity_type === 'note' ? db.notes
       : item.entity_type === 'notebook' ? db.notebooks : null
     if (!table) throw Object.assign(new Error(`不支持的同步类型：${item.entity_type}`), { code: 'invalid-argument' })
@@ -145,12 +165,17 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
   const latest = new Map()
   for (const item of items) latest.set(`${item.entity_type}:${item.entity_id}`, item)
   // New changes have a higher queue ID and survive this acknowledgement.
-  const acknowledge = async ({ item, record }) => {
+  const acknowledge = async ({ item, record }, revisions) => {
     const syncBase = item.entity_type === 'note' ? await noteFingerprint(record) : null
     await db.transaction('rw', db.sync_outbox, db.notes, async () => {
       assertCurrent()
       if (syncBase) {
         const updated = { sync_base_key: syncBase }
+        const revision = revisions?.get?.(item.entity_id)
+        if (revision) {
+          const current = await db.notes.get(item.entity_id)
+          if (compareServerRevisions(revision, current?.server_revision) > 0) updated.server_revision = revision
+        }
         if (record.transfer_files?.length && await db.sync_outbox.get(item.id)) updated.transfer_files = []
         await db.notes.update(item.entity_id, updated)
       }
@@ -178,8 +203,8 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
   const uploadOne = async ({ item, record }) => {
     try {
       assertCurrent()
-      await upload(item.entity_type, item.entity_id, record)
-      await acknowledge({ item, record })
+      const revisions = await upload(item.entity_type, item.entity_id, record)
+      await acknowledge({ item, record }, revisions)
     } catch (error) {
       await rememberFailure(item, error)
     }
@@ -190,15 +215,16 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
     batch = []; chars = 0
     if (!entries.length) return
     if (entries.length === 1) { await uploadOne(entries[0]); return }
+    let revisions
     try {
-      await uploadBatch(entries.map(({ item, record }) => ({ entityType: item.entity_type, id: item.entity_id, record })))
+      revisions = await uploadBatch(entries.map(({ item, record }) => ({ entityType: item.entity_type, id: item.entity_id, record })))
     } catch {
       assertCurrent()
       for (const entry of entries) await uploadOne(entry)
       return
     }
     assertCurrent()
-    for (const entry of entries) await acknowledge(entry)
+    for (const entry of entries) await acknowledge(entry, revisions)
   }
   for (const item of latest.values()) {
     assertCurrent()

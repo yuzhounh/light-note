@@ -2,8 +2,9 @@ import Dexie from 'dexie'
 import { db as localDatabase, DEFAULT_NOTEBOOK_ID } from './database.js'
 import { syncService } from '../sync/syncService.js'
 import { queueOutbox, purgedNote } from '../sync/syncStore.js'
-import { draftsFor } from '../sync/noteDrafts.js'
+import { draftNoteId, draftsFor } from '../sync/noteDrafts.js'
 import { getAllNoteIds, getNotePage } from './notePages.js'
+import { removePurgedNoteFiles } from './purgedNoteFiles.js'
 
 export function getFormattedLocalTimestamp() {
   const now = new Date()
@@ -213,21 +214,25 @@ export function createNotesRepository(db = localDatabase) {
       })
     },
 
-    async recoverDraft(draft) {
+    async recoverDraft(draft, { asConflict = false } = {}) {
       const fields = Object.fromEntries(VERSIONED_FIELDS.filter(key => draft[key] !== undefined).map(key => [key, draft[key]]))
-      await db.transaction('rw', db.notes, db.note_versions, db.sync_outbox, db.editor_drafts, async () => {
-        if ((await db.editor_drafts.get(draft.id))?.token !== draft.token) return
-        const note = await db.notes.get(draft.id)
-        if (!note || note.is_deleted || note.purged_at) return
-        if (!Object.entries(fields).some(([key, value]) => note[key] !== value)) return
-        if (note.updated_at !== draft.base_updated_at && Date.parse(note.updated_at) > draft.captured_at) {
-          await db.note_versions.put({
-            ...fields, id: `draft:${draft.token}`, note_id: draft.id, version: note.version,
-            created_at: new Date(draft.captured_at).toISOString(), is_conflict: true, source: 'draft',
-          })
-          return
+      return db.transaction('rw', db.notes, db.note_versions, db.sync_outbox, db.editor_drafts, async () => {
+        const source = await db.editor_drafts.get(draft.id)
+        if (!source || source.token !== draft.token) return false
+        const noteId = draftNoteId(source)
+        const note = await db.notes.get(noteId)
+        if (note && !note.purged_at && Object.entries(fields).some(([key, value]) => note[key] !== value)) {
+          if (asConflict || note.is_deleted || (note.updated_at !== draft.base_updated_at && Date.parse(note.updated_at) > draft.captured_at)) {
+            await db.note_versions.put({
+              ...fields, id: `draft:${draft.token}`, note_id: noteId, version: note.version,
+              created_at: new Date(draft.captured_at ?? Date.now()).toISOString(), is_conflict: true, source: 'draft',
+            })
+          } else {
+            await this._updateNote(noteId, fields)
+          }
         }
-        await this._updateNote(draft.id, fields)
+        await db.editor_drafts.delete(draft.id)
+        return Boolean(note && !note.purged_at)
       })
     },
 
@@ -284,14 +289,14 @@ export function createNotesRepository(db = localDatabase) {
 
     async permanentDeleteNote(id) {
       const drafts = draftsFor(db)
+      const draft = drafts.get(id)
       await drafts.discard(id)
-      await db.transaction('rw', db.notes, db.note_tags, db.sync_outbox, db.note_versions, db.editor_drafts, async () => {
+      await db.transaction('rw', db.notes, db.note_tags, db.sync_outbox, db.note_versions, db.editor_drafts, db.backup_files, async () => {
         const note = await db.notes.get(id)
         if (!note || note.purged_at) return
         await db.notes.put(purgedNote(id, new Date().toISOString(), note))
         await db.note_tags.where('note_id').equals(id).delete()
-        await db.note_versions.where('note_id').equals(id).delete()
-        await db.editor_drafts.delete(id)
+        await removePurgedNoteFiles(db, id, draft ? [note, draft] : [note])
         await queueOutbox('note', id, 'upsert', db)
       })
       drafts.notify()

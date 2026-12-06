@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { X } from 'lucide-react'
 import { NotesRepository } from '../../core/db/notesRepository'
 import { useBackDismiss } from '../../hooks/useBackDismiss'
+import { renderHistoryPreview } from '../../core/historyPreview.js'
 
 function formatTime(iso) {
   if (!iso) return '-'
@@ -14,6 +15,7 @@ function formatTime(iso) {
 export function HistoryModal({ note, onClose, onRestore, repository = NotesRepository }) {
   const [versions, setVersions] = useState(null)
   const [selectedId, setSelectedId] = useState(null)
+  const preview = useRef(null)
   useBackDismiss(true, onClose, 60)
 
   useEffect(() => {
@@ -33,6 +35,9 @@ export function HistoryModal({ note, onClose, onRestore, repository = NotesRepos
   }, [onClose])
 
   const selected = versions?.find(v => v.id === selectedId)
+  useEffect(() => {
+    if (preview.current) renderHistoryPreview(preview.current, selected?.body_html)
+  }, [selected])
 
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 backdrop-blur-xs p-3" onClick={onClose}>
@@ -93,9 +98,8 @@ export function HistoryModal({ note, onClose, onRestore, repository = NotesRepos
                       {selected.body_text}
                     </div>
                   ) : (
-                    <div data-no-i18n="true"
+                    <div ref={preview} data-no-i18n="true"
                       className="text-sm leading-6 text-zinc-800 dark:text-zinc-200 break-words [&_img]:max-w-full [&_ul]:list-disc [&_ol]:list-decimal [&_ul]:pl-5 [&_ol]:pl-5 [&_h1]:text-lg [&_h1]:font-semibold [&_h2]:text-base [&_h2]:font-semibold [&_p]:my-2"
-                      dangerouslySetInnerHTML={{ __html: selected.body_html || '' }}
                     />
                   )}
                 </>
