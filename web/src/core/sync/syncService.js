@@ -17,7 +17,7 @@ import { db as localDatabase, databaseForAccount } from '../db/database.js'
 import { mergeRemoteNote, mergeRemoteNotebook, pushPendingChanges, toIsoString } from './syncStore.js'
 import { buildSyncPayload } from './syncPayload.js'
 import { draftsFor } from './noteDrafts.js'
-import { findNoteConflict } from './noteConflicts.js'
+import { findNoteConflict, planPermanentDelete } from './noteConflicts.js'
 import { ATTACHMENT_URL_PREFIX, findAttachmentCloudPath, normalizeAttachmentPath } from './attachmentPaths.js'
 import { Capacitor } from '@capacitor/core'
 import { cachedImageUrl, releaseImageUrls } from './imageCache.js'
@@ -46,6 +46,7 @@ const syncState = {
   status: 'idle', // 'idle' | 'syncing' | 'synced' | 'error'
   lastSyncedAt: null,
   error: null,
+  attachmentStatus: 'idle',
   outboxCount: 0
 }
 
@@ -135,6 +136,7 @@ export const syncService = {
       syncState.status = 'idle'
       syncState.error = null
       syncState.lastSyncedAt = null
+      syncState.attachmentStatus = 'idle'
       syncState.outboxCount = 0
       notifyListeners()
       if (user?.uid) {
@@ -338,8 +340,18 @@ export const syncService = {
       const epoch = await prepareDownloadOwner(user.uid, () => this._assertCurrent(session), db)
       const notebooks = await this._pullCollection(user, session, 'notebooks', epoch, callback)
       const notes = await this._pullCollection(user, session, 'notes', epoch, callback)
-      try { await this._pullCollection(user, session, 'attachments', epoch, callback) }
-      catch (error) { this._assertCurrent(session); attachmentFailure = error; console.warn('Sync attachments skipped:', error) }
+      syncState.attachmentStatus = 'syncing'
+      notifyListeners()
+      try {
+        await this._pullCollection(user, session, 'attachments', epoch, callback)
+        this._assertCurrent(session)
+        syncState.attachmentStatus = 'synced'
+      } catch (error) {
+        this._assertCurrent(session)
+        attachmentFailure = error
+        syncState.attachmentStatus = 'error'
+        console.warn('Sync attachments skipped:', error)
+      }
       this._assertCurrent(session)
       await assertDownloadEpoch(epoch, db)
       await this.pushOutbox(user)
@@ -366,7 +378,9 @@ export const syncService = {
       if (this._isCurrent(session)) {
         try {
           const ready = await this.startRealtimeSync(user, callback)
-          if (failure || !ready) this._schedulePullRetry(session, failure || attachmentFailure, callback)
+          if (failure || attachmentFailure || !ready) {
+            this._schedulePullRetry(session, failure || attachmentFailure, callback)
+          }
         } catch (error) { this._schedulePullRetry(session, error, callback) }
       }
     }
@@ -484,18 +498,31 @@ export const syncService = {
           const observed = await Promise.all(notes.map(async entry => {
             const snapshot = await transaction.get(entry.ref)
             const remote = snapshot.exists() ? snapshot.data() : null
-            return { id: entry.id, revision: remote ? serverRevision(remote) : null,
-              conflict: remote ? await findNoteConflict(entry.record, remote) : null }
+            const deletion = await planPermanentDelete(entry.record, remote)
+            const recovery = deletion?.recovery
+            const copyRef = recovery && this._firebase.doc(firestore, 'users', user.uid, 'notes', recovery.id)
+            const createCopy = copyRef && !(await transaction.get(copyRef)).exists()
+            return {
+              id: entry.id, revision: remote ? serverRevision(remote) : null,
+              keptRemote: deletion?.keepRemote ? { ...remote, id: entry.id } : null,
+              recovery: createCopy ? recovery : null, copyRef,
+              conflict: remote && !deletion ? await findNoteConflict(entry.record, remote) : null,
+            }
           }))
           this._assertCurrent(session)
           const unrecorded = observed.map(result => result.conflict)
             .filter(version => version && !savedConflicts.has(version.id))
           if (unrecorded.length) throw new UnrecordedConflicts(unrecorded)
+          const plans = new Map(observed.map(result => [result.id, result]))
           for (const entry of documents) {
+            if (entry.entityType === 'note' && plans.get(entry.id)?.keptRemote) continue
             transaction.set(entry.ref, buildSyncPayload(entry.entityType, entry.record), { merge: true })
           }
+          for (const plan of observed) {
+            if (plan.recovery) transaction.set(plan.copyRef, buildSyncPayload('note', plan.recovery))
+          }
           for (const entry of attachmentWrites) transaction.set(entry.ref, entry.payload, { merge: true })
-          return new Map(observed.map(result => [result.id, result.revision]))
+          return plans
         })
       } catch (error) {
         if (!(error instanceof UnrecordedConflicts)) throw error
@@ -536,7 +563,15 @@ export const syncService = {
       unsubscribers.push(this._firebase.onSnapshot(deltaQuery(this._firebase, reference, cursor),
         { includeMetadataChanges: true },
         snapshot => this._processSnapshot(session, epoch, kind, snapshot, onDataChange),
-        error => { if (this._isCurrent(session) && epoch === this._snapshotEpoch) console.warn(`Realtime ${kind} listener warning:`, error) }))
+        error => {
+          if (!this._isCurrent(session) || epoch !== this._snapshotEpoch) return
+          console.warn(`Realtime ${kind} listener warning:`, error)
+          if (kind === 'attachments') {
+            syncState.attachmentStatus = 'error'
+            notifyListeners()
+            this._schedulePullRetry(session, error, onDataChange)
+          }
+        }))
     }
     return ready
   },
@@ -567,11 +602,22 @@ export const syncService = {
         return changed
       }, epoch)
       if (committedCursor && this._isCurrent(session) && epoch === this._snapshotEpoch) this._listenCursors.set(kind, committedCursor)
+      if (kind === 'attachments' && this._isCurrent(session) && epoch === this._snapshotEpoch &&
+          syncState.attachmentStatus !== 'synced') {
+        syncState.attachmentStatus = 'synced'
+        notifyListeners()
+      }
       const callback = onDataChange || this.onDataChange
       if (changed && this._isCurrent(session) && epoch === this._snapshotEpoch) callback?.()
     } catch (error) {
       if (!(error instanceof SyncCancelledError) && this._isCurrent(session) && epoch === this._snapshotEpoch) {
-        syncState.status = 'error'; syncState.error = error.message || '同步失败'; notifyListeners()
+        if (kind === 'attachments') {
+          syncState.attachmentStatus = 'error'
+          this._schedulePullRetry(session, error, onDataChange)
+        } else {
+          syncState.status = 'error'; syncState.error = error.message || '同步失败'
+        }
+        notifyListeners()
       }
     }
   },

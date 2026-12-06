@@ -2,8 +2,9 @@ import 'fake-indexeddb/auto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { Capacitor } from '@capacitor/core'
+import { zipSync } from 'fflate'
 import { LightNoteDatabase, db as legacyDatabase } from '../src/core/db/database.js'
-import { createCompleteBackup, getStoredAttachment, importBackup, inspectBackupConflicts, readBackup } from '../src/core/db/backup.js'
+import { createCompleteBackup, getStoredAttachment, importBackup, inspectBackupConflicts, inspectBackupRestore, readBackup } from '../src/core/db/backup.js'
 import { BACKUP_TABLES, blobDigest, readBackupArchive, writeBackupArchive } from '../src/core/db/backupArchive.js'
 import { saveAndroidBackup } from '../src/core/db/backupFileIO.js'
 import { createNotesRepository } from '../src/core/db/notesRepository.js'
@@ -12,6 +13,50 @@ import { syncService } from '../src/core/sync/syncService.js'
 
 const link = 'https://lightnote.attachments/ab/synthetic.png'
 const path = 'ab/synthetic.png'
+
+test('restarting the same backup skips recovered copies and restores an individually missing note', async t => {
+  const database = new LightNoteDatabase('repeated-archive')
+  t.after(() => database.delete())
+  const tables = Object.fromEntries(BACKUP_TABLES.map(table => [table, []]))
+  tables.notes.push({ id: 'a', title: 'Archived A' }, { id: 'b', title: 'Archived B' })
+  const archive = await writeBackupArchive(tables, new Map())
+  await database.notes.add({ id: 'a', title: 'Current A' })
+  assert.equal((await importBackup(archive, database)).copies, 1)
+  assert.deepEqual(await inspectBackupRestore(database, await readBackup(archive)), { skipped: 2, conflicts: [] })
+  assert.equal((await importBackup(archive, database)).notes, 0)
+  assert.equal(await database.notes.count(), 3)
+  await database.notes.update('b', { purged_at: '2026-12-06T08:00:00Z' })
+  const resumed = await importBackup(archive, database)
+  assert.equal(resumed.skipped, 1)
+  assert.equal(resumed.notes, 1)
+  assert.equal(await database.notes.where('title').equals('Archived A（恢复副本）').count(), 1)
+  assert.equal(await database.notes.where('title').equals('Archived B（恢复副本）').count(), 1)
+})
+
+test('cold attachment fetches have bounded concurrency and identify the affected note on failure', async t => {
+  const database = new LightNoteDatabase('cold-archive-attachments')
+  t.after(() => database.delete())
+  const images = Array.from({ length: 8 }, (_, index) => `https://lightnote.attachments/audit/${index}.png`)
+  await database.notes.add({ id: 'note', title: 'Field notes', body_html: images.map(src => `<img src="${src}">`).join('') })
+  let active = 0, peak = 0
+  await assert.rejects(createCompleteBackup(database, {
+    fetchAttachment: async src => {
+      active++
+      peak = Math.max(peak, active)
+      await new Promise(resolve => setTimeout(resolve, 10))
+      active--
+      if (src === images[2]) throw Object.assign(new Error('not authorized'), { code: 'storage/unauthorized' })
+      return new Blob(['fixture'])
+    },
+  }), /1 个引用附件暂不可用。.*Field notes.*2\.png.*没有附件访问权限/)
+  assert.equal(peak, 3)
+  assert.equal(active, 0)
+})
+
+test('a Windows ZIP reports the client it can be restored in', async () => {
+  const file = new Blob([zipSync({ 'lightnote.db': new Uint8Array([1, 2, 3]) })])
+  await assert.rejects(readBackup(file), /Windows 完整备份.*Windows 版恢复/)
+})
 
 test('complete backup restores history, pending draft and independent image bytes', async t => {
   const source = new LightNoteDatabase('backup-source')

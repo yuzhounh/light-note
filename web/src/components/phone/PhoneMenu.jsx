@@ -205,7 +205,8 @@ export function PhoneMenu({
       if (result.cancelled) return
       const message = result.restoredToDevice ? `已恢复到本机笔记 · ${result.notes} 篇`
         : `已导入 ${result.notebooks} 个笔记本、${result.notes} 篇笔记`
-      showToast(message + (result.copies ? ` · ${result.copies} 篇恢复副本` : '')
+      showToast(message + (result.skipped ? ` · 跳过 ${result.skipped} 篇已恢复笔记` : '')
+        + (result.copies ? ` · ${result.copies} 篇恢复副本` : '')
         + (result.draftRecoveryPending ? ' · 草稿待恢复' : ''))
     })
   }

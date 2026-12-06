@@ -4,7 +4,7 @@ import { createNotesRepository } from './core/db/notesRepository'
 import { createNoteListLoader, noteQuery } from './core/db/noteListLoader'
 import { asNoteSummary } from './core/db/noteIndex'
 import { db as localDatabase, databaseForAccount, seedInitialData } from './core/db/database'
-import { exportBackup, getStoredAttachment, inspectBackupConflicts, readBackup, restoreBackup } from './core/db/backup'
+import { exportBackup, getStoredAttachment, inspectBackupRestore, readBackup, restoreBackup } from './core/db/backup'
 import { copyDeviceNotes } from './core/db/copyNotes'
 import { syncService, subscribeSyncState } from './core/sync/syncService'
 import { draftsFor } from './core/sync/noteDrafts'
@@ -251,17 +251,21 @@ function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onT
     const { complete } = backup
     const destination = complete ? localDatabase : database
     await draftsFor(destination).flushAll()
-    const conflicts = await inspectBackupConflicts(destination, backup)
-    if (conflicts.length) {
+    const { conflicts, skipped } = await inspectBackupRestore(destination, backup)
+    if (conflicts.length || (skipped && skipped < backup.tables.notes.length)) {
       const sample = conflicts.slice(0, 8).map(title => `• ${title.slice(0, 100)}`).join('\n')
       const remaining = conflicts.length > 8 ? `\n另有 ${conflicts.length - 8} 篇` : ''
-      if (!window.confirm(`以下 ${conflicts.length} 篇笔记与当前内容不同，将保留当前笔记并恢复副本。\n\n${sample}${remaining}`)) {
+      const skippedText = skipped ? `有 ${skipped} 篇已恢复的笔记将跳过。\n` : ''
+      const detail = conflicts.length
+        ? `以下 ${conflicts.length} 篇笔记与当前内容不同，将保留当前笔记并恢复副本。\n\n${sample}${remaining}`
+        : '恢复这份备份中其余的笔记？'
+      if (!window.confirm(skippedText + detail)) {
         return { cancelled: true }
       }
     }
     const result = await restoreBackup(backup, destination)
     let draftRecoveryPending = false
-    if (complete) {
+    if (complete && (result.notes || result.drafts)) {
       const repo = createNotesRepository(destination)
       try {
         await draftsFor(destination).recover((draft, options) => repo.recoverDraft(draft, options))
@@ -354,7 +358,7 @@ function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onT
     const updated = patchNote(activeNote, { title: newTitle })
     setActiveNote(updated)
     setNotes(prev => prev.map(n => n.id === updated.id ? asNoteSummary(updated) : n))
-    triggerAutoSave(updated)
+    triggerAutoSave(updated, { group: 'title', base: activeNote })
   }
 
   // Update Note Body Content: the editor snapshot serializes only when a field is first read (autosave, preview)
@@ -363,14 +367,21 @@ function NoteWorkspace({ currentUser, database, accountDatabase, appearance, onT
     const updated = withEditorContent(activeNote, snapshot)
     setActiveNote(updated)
     setNotes(prev => prev.map(n => n.id === updated.id ? asNoteSummary(updated) : n))
-    triggerAutoSave(updated)
+    triggerAutoSave(updated, { group: 'body', base: activeNote })
   }
 
   // 500ms Debounced Auto-Save
-  function triggerAutoSave(noteToSave) {
-    noteDrafts.schedule(noteToSave, note => NotesRepository.saveNote(note.id, {
-      title: note.title, bodyHtml: note.body_html, bodyText: note.body_text, bodyJson: note.body_json,
-    }))
+  function triggerAutoSave(noteToSave, change) {
+    noteDrafts.schedule(noteToSave, async (note, edit) => {
+      const saved = await NotesRepository.saveNote(note.id, {
+        title: note.title, bodyHtml: note.body_html, bodyText: note.body_text, bodyJson: note.body_json,
+      }, edit)
+      if (saved && activeRef.current === note && noteDrafts.get(note.id) === note) {
+        setActiveNote(current => current === note ? saved : current)
+        setNotes(current => current.map(row => row.id === saved.id ? asNoteSummary(saved) : row))
+      }
+      return saved
+    }, change)
   }
 
   // Soft Delete Note (Move to Trash)

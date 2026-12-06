@@ -22,7 +22,7 @@ const THINNING_AGE_MS = 48 * 60 * 60 * 1000
 const MAX_VERSIONS = 50
 const lastSnapshotAt = new Map()
 
-async function snapshotBeforeChange(db, note, nextUpdatedAt, force) {
+async function snapshotBeforeChange(db, note, nextUpdatedAt, force, asConflict) {
   const key = JSON.stringify([db.name, note.id])
   const last = lastSnapshotAt.get(key)
   if (!force && last !== undefined && Date.parse(nextUpdatedAt) - last < SNAPSHOT_INTERVAL_MS) return
@@ -34,6 +34,7 @@ async function snapshotBeforeChange(db, note, nextUpdatedAt, force) {
     body_html: note.body_html,
     body_text: note.body_text,
     body_json: note.body_json,
+    ...(asConflict ? { is_conflict: true, source: 'draft' } : {}),
     created_at: note.updated_at || nextUpdatedAt,
   })
   lastSnapshotAt.set(key, Date.parse(nextUpdatedAt))
@@ -204,27 +205,52 @@ export function createNotesRepository(db = localDatabase) {
       return note
     },
 
-    async saveNote(id, { title, bodyHtml, bodyText, bodyJson }) {
+    async saveNote(id, { title, bodyHtml, bodyText, bodyJson }, edit = null) {
       const cleanTitle = title.trim() || '无标题笔记'
-      await this._updateNote(id, {
+      const changes = {
         title: cleanTitle,
         body_html: bodyHtml,
         body_text: bodyText,
         ...(bodyJson !== undefined ? { body_json: bodyJson } : {}),
+      }
+      if (!edit) return this._updateNote(id, changes)
+      const patch = Object.fromEntries(Object.entries(changes).filter(([key]) => edit.fields.includes(key)))
+      return db.transaction('rw', db.notes, db.note_versions, db.sync_outbox, async () => {
+        const note = await db.notes.get(id)
+        if (!note || note.purged_at) throw new Error('笔记已被永久删除，编辑保留在本机草稿。')
+        const conflict = Object.entries(patch).some(([key, value]) => note[key] !== value &&
+          (note[key] ?? null) !== (edit.base[key] ?? null))
+        await this._updateNote(id, patch, { forceSnapshot: conflict, asConflict: conflict })
+        return db.notes.get(id)
       })
     },
 
     async recoverDraft(draft, { asConflict = false } = {}) {
-      const fields = Object.fromEntries(VERSIONED_FIELDS.filter(key => draft[key] !== undefined).map(key => [key, draft[key]]))
+      const scoped = Array.isArray(draft.edit_fields) && draft.base_fields
+      const fields = Object.fromEntries(VERSIONED_FIELDS.filter(key => draft[key] !== undefined &&
+        (!scoped || draft.edit_fields.includes(key))).map(key => [key, draft[key]]))
       return db.transaction('rw', db.notes, db.note_versions, db.sync_outbox, db.editor_drafts, async () => {
         const source = await db.editor_drafts.get(draft.id)
         if (!source || source.token !== draft.token) return false
         const noteId = draftNoteId(source)
         const note = await db.notes.get(noteId)
-        if (note && !note.purged_at && Object.entries(fields).some(([key, value]) => note[key] !== value)) {
-          if (asConflict || note.is_deleted || (note.updated_at !== draft.base_updated_at && Date.parse(note.updated_at) > draft.captured_at)) {
+        if (scoped && note?.purged_at) {
+          const id = crypto.randomUUID()
+          const timestamp = new Date(draft.captured_at ?? Date.now()).toISOString()
+          await db.notes.add({
+            id, title: `${draft.title || '无标题笔记'}（恢复的草稿）`, body_html: draft.body_html,
+            body_text: draft.body_text, body_json: draft.body_json, version: 1,
+            created_at: timestamp, updated_at: timestamp, is_deleted: 0,
+          })
+          await queueOutbox('note', id, 'upsert', db)
+        } else if (note && !note.purged_at && Object.entries(fields).some(([key, value]) => note[key] !== value)) {
+          const overlap = scoped
+            ? Object.entries(fields).some(([key, value]) => note[key] !== value && (note[key] ?? null) !== (draft.base_fields[key] ?? null))
+            : (note.updated_at !== draft.base_updated_at && Date.parse(note.updated_at) > draft.captured_at)
+          if (asConflict || note.is_deleted || overlap) {
             await db.note_versions.put({
-              ...fields, id: `draft:${draft.token}`, note_id: noteId, version: note.version,
+              ...Object.fromEntries(VERSIONED_FIELDS.map(key => [key, note[key]])), ...fields,
+              id: `draft:${draft.token}`, note_id: noteId, version: note.version,
               created_at: new Date(draft.captured_at ?? Date.now()).toISOString(), is_conflict: true, source: 'draft',
             })
           } else {
@@ -236,7 +262,7 @@ export function createNotesRepository(db = localDatabase) {
       })
     },
 
-    async _updateNote(id, changes, { forceSnapshot = false } = {}) {
+    async _updateNote(id, changes, { forceSnapshot = false, asConflict = false } = {}) {
       await db.transaction('rw', db.notes, db.sync_outbox, db.note_versions, async () => {
         const note = await db.notes.get(id)
         if (!note || note.purged_at) return
@@ -244,7 +270,7 @@ export function createNotesRepository(db = localDatabase) {
         if (!forceSnapshot && Object.entries(applied).every(([key, value]) => note[key] === value)) return
         const updatedAt = new Date().toISOString()
         if (VERSIONED_FIELDS.some(field => field in applied && applied[field] !== note[field])) {
-          await snapshotBeforeChange(db, note, updatedAt, forceSnapshot)
+          await snapshotBeforeChange(db, note, updatedAt, forceSnapshot, asConflict)
         }
         await db.notes.update(id, {
           ...applied,

@@ -432,6 +432,47 @@ test('an active draft keeps the sync state pending even when there is no upload 
   assert.equal(syncService.getSyncState().outboxCount, 1)
 })
 
+for (const deletion of ['cloud', 'local']) {
+  test(`an edit concurrent with permanent deletion on the ${deletion} side is kept in one recovery copy`, async t => {
+    const initial = remoteNote({ serverUpdatedAt: { seconds: 100, nanoseconds: 0 } })
+    await mergeRemoteNote(initial)
+    if (deletion === 'local') await NotesRepository.permanentDeleteNote(initial.id)
+    else await save(initial.id, 'Offline edited text')
+    const pending = await db.notes.get(initial.id)
+
+    const remote = remoteNote({
+      updatedAt: future, serverUpdatedAt: { seconds: 200, nanoseconds: 0 },
+      ...(deletion === 'cloud'
+        ? { title: 'Purged', bodyText: '', bodyHtml: '<p></p>', bodyJson: '{}', deletedAt: future, purgedAt: future }
+        : { title: 'Other device edit', bodyText: 'Other device edit', bodyHtml: '<p>Other device edit</p>' }),
+    })
+    const cloud = new Map([[initial.id, remote]])
+    fakeCloud(t)
+    t.mock.method(syncService._firebase, 'runTransaction', async (_firestore, run) => {
+      const changes = new Map()
+      const result = await run({
+        get: async ({ id }) => ({ exists: () => cloud.has(id), data: () => cloud.get(id) }),
+        set: ({ id }, payload) => changes.set(id, payload),
+      })
+      for (const [id, payload] of changes) cloud.set(id, { ...cloud.get(id), ...payload })
+      return result
+    })
+    syncService.currentUser = { uid: 'synthetic' }
+    await syncService.pushOutbox()
+    const expected = deletion === 'cloud' ? 'Offline edited text' : 'Other device edit'
+    assert.ok(cloud.get(initial.id).purgedAt)
+    assert.ok((await db.notes.get(initial.id)).purged_at)
+    const available = (await db.notes.toArray()).filter(note => !note.purged_at)
+    assert.equal(available.length, 1)
+    assert.equal(available[0].body_text, expected)
+    assert.equal(cloud.get(available[0].id).bodyText, expected)
+    assert.equal(await db.sync_outbox.count(), 0)
+
+    await syncService._uploadBatch(syncService.currentUser, [{ entityType: 'note', id: initial.id, record: pending }])
+    assert.equal(cloud.size, 2)
+  })
+}
+
 test('a copied image is uploaded to the destination account before the note transaction', async t => {
   fakeCloud(t)
   t.mock.method(syncService, '_getServices', () => ({ firestore: {}, storage: {} }))

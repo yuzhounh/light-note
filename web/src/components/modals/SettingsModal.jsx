@@ -69,12 +69,13 @@ export function SettingsModal({
     if (!file) return
 
     try {
-      const { notebooks, notes, restoredToDevice, attachments, copies, cancelled, draftRecoveryPending } = await onImportBackup(file)
+      const { notebooks, notes, restoredToDevice, attachments, copies, cancelled, draftRecoveryPending, skipped } = await onImportBackup(file)
       if (cancelled) return
       const message = restoredToDevice
         ? `已恢复到本机笔记 · ${notes} 篇笔记，${attachments} 个附件。`
         : `导入成功 · ${notebooks} 个笔记本，${notes} 篇笔记。`
-      setMsg(message + (copies ? ` ${copies} 篇另存为恢复副本。` : '')
+      setMsg(message + (skipped ? ` 已跳过 ${skipped} 篇此前恢复的笔记。` : '')
+        + (copies ? ` ${copies} 篇另存为恢复副本。` : '')
         + (draftRecoveryPending ? ' 已导入的草稿仍可重新打开后恢复。' : ''))
     } catch (err) {
       setMsg('导入失败：' + err.message)

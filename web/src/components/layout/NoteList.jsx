@@ -45,7 +45,9 @@ function SyncLabel({ state, onOpenIssues }) {
   if (state?.status === 'error') return <button type="button" data-no-i18n="true"
     onClick={onOpenIssues}
     className="text-[11px] font-normal whitespace-nowrap text-rose-500 cursor-pointer">{text}</button>
-  return text ? <span role="status" data-no-i18n="true" className={`text-[11px] font-normal whitespace-nowrap ${state.status === 'save-error' ? 'text-rose-500' : 'text-zinc-400 dark:text-zinc-500'}`}>{text}</span> : null
+  const color = state?.status === 'save-error' ? 'text-rose-500' :
+    state?.attachmentStatus === 'error' ? 'text-amber-700 dark:text-amber-300' : 'text-zinc-400 dark:text-zinc-500'
+  return text ? <span role="status" data-no-i18n="true" className={`text-[11px] font-normal whitespace-nowrap ${color}`}>{text}</span> : null
 }
 
 export function NoteList({

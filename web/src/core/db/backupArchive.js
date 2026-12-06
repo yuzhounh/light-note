@@ -58,6 +58,9 @@ export async function readBackupArchive(file) {
   if (!(end[0] === 80 && end[1] === 75 && end[2] === 5 && end[3] === 6)) throw new Error('备份包不完整。')
   const files = new Map()
   const unzip = new Unzip(entry => {
+    if (entry.name === 'lightnote.db') {
+      throw new Error('这是 Windows 完整备份，请在 LightNote Windows 版恢复。')
+    }
     if (files.has(entry.name) || (entry.name !== manifestEntry && !assetEntry.test(entry.name)) || entry.compression !== 0) {
       throw new Error('备份包包含无法读取的文件。')
     }
@@ -99,5 +102,5 @@ export async function readBackupArchive(file) {
     ...data.tables.notes, ...data.tables.note_versions, ...data.tables.editor_drafts,
   ])
   if (referenced.some(path => !paths.has(path))) throw new Error('备份包缺少笔记引用的附件。')
-  return { tables: data.tables, attachments }
+  return { tables: data.tables, attachments, archiveId: await blobDigest(manifest) }
 }

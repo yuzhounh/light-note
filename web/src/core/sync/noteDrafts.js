@@ -1,5 +1,18 @@
 // Older backups used the note ID as the draft's primary key.
 export const draftNoteId = draft => draft.note_id ?? draft.id
+const EDIT_FIELDS = { title: ['title'], body: ['body_json', 'body_html', 'body_text'] }
+
+function changedFields(edits) {
+  if (!edits) return null
+  const fields = [], base = {}
+  for (const [group, edit] of Object.entries(edits)) {
+    for (const field of EDIT_FIELDS[group]) {
+      fields.push(field)
+      base[field] = edit.base[field]
+    }
+  }
+  return { fields, base }
+}
 
 // Protect editor changes before the debounced IndexedDB write finishes.
 export class DraftAutosave {
@@ -25,27 +38,46 @@ export class DraftAutosave {
     for (const listener of this.listeners) listener(status)
   }
 
-  schedule(note, save) {
+  schedule(note, save, change = null) {
     this.generation++
-    clearTimeout(this.entries.get(note.id)?.timer)
+    const previous = this.entries.get(note.id)
+    clearTimeout(previous?.timer)
     this.#editorId ??= crypto.randomUUID()
     const entry = { note, save, token: crypto.randomUUID(), capturedAt: Date.now(), draftId: `${this.#editorId}:${note.id}` }
+    if (change) {
+      entry.edits = {
+        ...previous?.edits,
+        [change.group]: { token: entry.token, base: previous?.edits?.[change.group]?.base ?? change.base },
+      }
+    }
     this.entries.set(note.id, entry)
+    this.persist(entry)
+    entry.timer = setTimeout(() => {
+      this.flush(note.id).catch(error => console.warn('Auto-save failed:', error))
+    }, 500)
+    this.notify()
+  }
+
+  persist(entry) {
     if (this.database) {
+      const { note } = entry
       const previous = this.writing.get(note.id)
-      entry.persisted = Promise.resolve(previous).catch(() => {}).then(async () => {
+      const persisted = Promise.resolve(previous).catch(() => {}).then(async () => {
         if (this.entries.get(note.id) !== entry) return
+        const edit = changedFields(entry.edits)
         await this.database.editor_drafts.put({
           id: entry.draftId, note_id: note.id, token: entry.token, captured_at: entry.capturedAt,
           base_updated_at: note.updated_at, title: note.title,
           body_html: note.body_html, body_text: note.body_text, body_json: note.body_json,
+          ...(edit ? { edit_fields: edit.fields, base_fields: edit.base } : {}),
         })
       })
-      this.writing.set(note.id, entry.persisted)
+      entry.persisted = persisted
+      this.writing.set(note.id, persisted)
       const done = () => {
-        if (this.writing.get(note.id) === entry.persisted) this.writing.delete(note.id)
+        if (this.writing.get(note.id) === persisted) this.writing.delete(note.id)
       }
-      entry.persisted.then(done, error => {
+      persisted.then(done, error => {
         done()
         if (this.entries.get(note.id) === entry) {
           entry.error = error
@@ -53,10 +85,6 @@ export class DraftAutosave {
         }
       })
     }
-    entry.timer = setTimeout(() => {
-      this.flush(note.id).catch(error => console.warn('Auto-save failed:', error))
-    }, 500)
-    this.notify()
   }
 
   async flush(id) {
@@ -70,7 +98,17 @@ export class DraftAutosave {
     }
     const job = Promise.resolve().then(async () => {
       await entry.persisted?.catch(() => {})
-      await entry.save(entry.note)
+      const saved = await entry.save(entry.note, changedFields(entry.edits))
+      const next = this.entries.get(id)
+      if (saved && entry.edits && next !== entry && next?.edits) {
+        // Do not send a field twice if a different field was edited while the first save ran.
+        for (const [group, edit] of Object.entries(entry.edits)) {
+          const newer = next.edits[group]
+          if (newer?.token === edit.token) delete next.edits[group]
+          else if (newer) newer.base = saved
+        }
+        this.persist(next)
+      }
       await this.removePersisted(entry.draftId, entry.token)
     })
     this.saving.set(id, job)

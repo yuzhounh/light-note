@@ -165,13 +165,17 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
   const latest = new Map()
   for (const item of items) latest.set(`${item.entity_type}:${item.entity_id}`, item)
   // New changes have a higher queue ID and survive this acknowledgement.
-  const acknowledge = async ({ item, record }, revisions) => {
+  const acknowledge = async ({ item, record }, plans) => {
     const syncBase = item.entity_type === 'note' ? await noteFingerprint(record) : null
-    await db.transaction('rw', db.sync_outbox, db.notes, async () => {
+    const plan = syncBase ? plans?.get?.(item.entity_id) : null
+    await db.transaction('rw', db.sync_outbox, db.notes, db.note_versions, db.editor_drafts, db.backup_files, async () => {
       assertCurrent()
-      if (syncBase) {
+      if (plan?.recovery && !await db.notes.get(plan.recovery.id)) {
+        await db.notes.add(plan.recovery)
+      }
+      if (syncBase && !plan?.keptRemote) {
         const updated = { sync_base_key: syncBase }
-        const revision = revisions?.get?.(item.entity_id)
+        const revision = plan?.revision
         if (revision) {
           const current = await db.notes.get(item.entity_id)
           if (compareServerRevisions(revision, current?.server_revision) > 0) updated.server_revision = revision
@@ -180,6 +184,7 @@ export async function pushPendingChanges(upload, assertCurrent = () => {}, uploa
         await db.notes.update(item.entity_id, updated)
       }
       await queuedFor(db, item.entity_type, item.entity_id).and(queued => queued.id <= item.id).delete()
+      if (plan?.keptRemote) await mergeRemoteNote(plan.keptRemote, 'modified', null, db)
       assertCurrent()
     })
   }

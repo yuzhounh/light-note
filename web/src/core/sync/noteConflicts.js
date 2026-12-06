@@ -1,4 +1,5 @@
 import Dexie from 'dexie'
+import { compareServerRevisions, serverRevision } from './syncCursor.js'
 
 const EMPTY_DOC = '{"type":"doc","content":[]}'
 
@@ -33,4 +34,30 @@ export async function findNoteConflict(local, remote) {
 export async function preserveNoteConflict(database, local, remote) {
   const conflict = await Dexie.waitFor(findNoteConflict(local, remote))
   if (conflict && !await database.note_versions.get(conflict.id)) await database.note_versions.add(conflict)
+}
+
+export async function planPermanentDelete(local, remote) {
+  const keepRemote = Boolean(remote?.purgedAt)
+  if (!keepRemote && (!remote || !local.purged_at)) return null
+  const source = keepRemote ? (local.purged_at ? null : local) : remote
+  if (!source) return { keepRemote }
+
+  const fingerprint = await noteFingerprint(source)
+  const remoteIsKnown = local.server_revision && serverRevision(remote) &&
+    compareServerRevisions(serverRevision(remote), local.server_revision) <= 0
+  if (fingerprint === local.sync_base_key || (!keepRemote && remoteIsKnown)) return { keepRemote }
+
+  const fields = content(source)
+  // A transaction retry or a lost upload acknowledgement must find the same recovery copy.
+  const key = await noteFingerprint({ title: local.id, body_text: fingerprint })
+  return {
+    keepRemote,
+    recovery: {
+      ...fields, id: `sync-recovery-${key}`, title: `${fields.title || '无标题笔记'}（同步冲突副本）`,
+      notebook_id: source.notebook_id ?? source.notebookId ?? null,
+      tags: Array.isArray(source.tags) ? source.tags : [],
+      is_deleted: 0, is_pinned: 0, version: 1,
+      created_at: local.updated_at, updated_at: local.updated_at,
+    },
+  }
 }

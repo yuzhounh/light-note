@@ -52,7 +52,8 @@ function StatusLine({ selecting, selectedCount, syncStatus, onOpenIssues }) {
         className="block !min-h-0 !min-w-0 text-[11px] leading-[14px] text-rose-500 cursor-pointer">{text}</button>
     )
   }
-  return text ? <div role="status" data-no-i18n="true" className="text-[11px] text-muted leading-[14px]">{text}</div> : null
+  return text ? <div role="status" data-no-i18n="true"
+    className={`text-[11px] leading-[14px] ${syncStatus?.attachmentStatus === 'error' ? 'text-amber-700 dark:text-amber-300' : 'text-muted'}`}>{text}</div> : null
 }
 
 export function PhoneNoteList({

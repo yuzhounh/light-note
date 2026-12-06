@@ -57,8 +57,9 @@ async function planAssetPaths(db, incoming) {
   return remapped
 }
 
-export async function restoreBackupTables(db, tables, attachments) {
-  const active = tables.notes.filter(note => !note.purged_at)
+export async function restoreBackupTables(db, tables, attachments, priorNotes = new Map(), priorBooks = new Map()) {
+  const remaining = tables.notes.filter(note => !priorNotes.has(note.id))
+  const active = remaining.filter(note => !note.purged_at)
   const activeIds = new Set(active.map(note => note.id))
   const referenced = new Set(attachmentPaths([
     ...active, ...(tables.note_versions ?? []).filter(version => activeIds.has(version.note_id)),
@@ -70,8 +71,9 @@ export async function restoreBackupTables(db, tables, attachments) {
     const path = paths.get(file.path)
     if (path !== file.path || !await db.backup_files.get(path)) await db.backup_files.add({ ...file, path })
   }
-  const notebooks = new Map()
+  const notebooks = new Map(priorBooks)
   for (const book of tables.notebooks) {
+    if (priorBooks.has(book.id)) continue
     const existing = await db.notebooks.get(book.id)
     if (!existing) {
       const { server_revision, ...record } = book
@@ -90,7 +92,7 @@ export async function restoreBackupTables(db, tables, attachments) {
   const notes = new Map()
   const drafts = draftsByNote(tables)
   let copies = 0
-  for (const archived of tables.notes) {
+  for (const archived of remaining) {
     const existing = await db.notes.get(archived.id)
     const { list_state, list_notebook, list_created, list_updated, list_card, search_grams,
       sync_base_key, server_revision, transfer_files, ...record } = archived
@@ -115,7 +117,9 @@ export async function restoreBackupTables(db, tables, attachments) {
   }
 
   const tags = new Map()
+  const linkedTags = new Set((tables.note_tags ?? []).filter(link => notes.has(link.note_id)).map(link => link.tag_id))
   for (const tag of tables.tags ?? []) {
+    if (priorNotes.size && !linkedTags.has(tag.id)) continue
     const existing = await db.tags.get(tag.id)
     const id = existing && existing.name !== tag.name ? crypto.randomUUID() : tag.id
     if (!existing || id !== tag.id) await db.tags.add({ ...tag, id })
@@ -158,5 +162,5 @@ export async function restoreBackupTables(db, tables, attachments) {
     const { server_revision, ...metadata } = file
     await db.attachments.add({ ...metadata, relative_path: paths.get(file.relative_path) ?? file.relative_path })
   }
-  return copies
+  return { copies, notes: new Map([...priorNotes, ...notes]), notebooks, attachments: neededAssets.length }
 }

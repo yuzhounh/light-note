@@ -7,6 +7,7 @@ import { NotesRepository } from '../src/core/db/notesRepository.js'
 import { importBackup } from '../src/core/db/backup.js'
 import { noteDrafts } from '../src/core/sync/noteDrafts.js'
 import { syncService } from '../src/core/sync/syncService.js'
+import { syncStatusLabel } from '../src/core/sync/syncStatus.js'
 import { cursorKey, deferredKey, newestCursor } from '../src/core/sync/syncCursor.js'
 
 const old = '2026-01-01T00:00:00.000Z'
@@ -255,4 +256,25 @@ test('attachment bootstrap failure retains increasing retry backoff while notes 
   await syncService.syncNow(); assert.equal(syncService._pullFailures, 1)
   await syncService.syncNow(); assert.equal(syncService._pullFailures, 2)
   assert.ok(await db.notes.get('n'))
+})
+
+test('an incremental attachment pull failure stays visible and schedules retry after notes sync', async t => {
+  cloud(t, [note('n', 1000)])
+  await syncService.syncNow()
+  const getDocs = syncService._firebase.getDocs
+  let interrupted = true
+  t.mock.method(console, 'warn', () => {})
+  t.mock.method(syncService._firebase, 'getDocs', target => {
+    if (interrupted && target.kind === 'attachments') throw Object.assign(new Error('temporary unavailable'), { code: 'unavailable' })
+    return getDocs(target)
+  })
+  await syncService.syncNow()
+  const partial = syncService.getSyncState()
+  assert.equal(partial.status, 'synced')
+  assert.equal(partial.attachmentStatus, 'error')
+  assert.equal(syncStatusLabel(partial), '文字已同步 · 附件待重试')
+  assert.ok(syncService._pullRetryTimeout)
+  interrupted = false
+  await syncService.syncNow()
+  assert.equal(syncService.getSyncState().attachmentStatus, 'synced')
 })

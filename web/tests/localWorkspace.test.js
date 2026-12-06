@@ -86,6 +86,29 @@ test('a prior IndexedDB schema upgrades in place and adds exact substring search
   assert.equal(loaded.created_at, original.created_at)
 })
 
+test('independent editor saves merge a title and body and retain overlapping body edits in history', async t => {
+  const database = new LightNoteDatabase('saved-two-editor-fields')
+  const second = new LightNoteDatabase(database.name)
+  t.after(async () => { second.close(); await database.delete() })
+  const note = await createNotesRepository(database).createNote({ title: 'Original', bodyText: 'Original body' })
+  const save = async (connection, base, changed, group) => {
+    const repo = createNotesRepository(connection)
+    const drafts = draftsFor(connection)
+    drafts.schedule({ ...base, ...changed }, (draft, edit) => repo.saveNote(note.id, {
+      title: draft.title, bodyHtml: draft.body_html, bodyText: draft.body_text, bodyJson: draft.body_json,
+    }, edit), { group, base })
+    await drafts.flush(note.id)
+  }
+  await save(database, note, { body_text: 'Body from first tab' }, 'body')
+  await save(second, note, { title: 'Title from second tab' }, 'title')
+  assert.equal((await database.notes.get(note.id)).body_text, 'Body from first tab')
+  await save(second, note, { body_text: 'Different body with stale baseline' }, 'body')
+  assert.equal((await database.notes.get(note.id)).title, 'Title from second tab')
+  const history = await createNotesRepository(database).getNoteVersions(note.id)
+  assert.ok(history.some(version => version.is_conflict && version.body_text === 'Body from first tab'))
+  assert.equal(await database.editor_drafts.count(), 0)
+})
+
 test('draft recovery can only apply the revision still stored by the browser', async t => {
   const database = new LightNoteDatabase('competing-draft')
   t.after(() => database.delete())

@@ -41,24 +41,40 @@ export async function createCompleteBackup(db = localDatabase, { owner, fetchAtt
     }
     return referenced
   })
-  const missing = []
-  for (const path of paths) {
-    if (assets.has(path)) continue
-    const src = ATTACHMENT_URL_PREFIX + path
-    const cached = await getCachedImageBlob(src, owner, db)
-    if (cached) {
-      assets.set(path, cached)
-      continue
+  const needed = [...paths].filter(path => !assets.has(path))
+  const missing = new Map()
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(3, needed.length) }, async () => {
+    while (next < needed.length) {
+      const path = needed[next++]
+      const src = ATTACHMENT_URL_PREFIX + path
+      try {
+        const blob = await getCachedImageBlob(src, owner, db) ?? await fetchAttachment?.(src)
+        if (blob?.size) assets.set(path, blob)
+        else missing.set(path, '当前没有可用文件')
+      } catch (error) {
+        const code = String(error?.code || '')
+        const reason = /unauthorized|permission-denied/.test(code) ? '没有附件访问权限' :
+          /object-not-found|not-found/.test(code) ? '来源账号中找不到此文件' : '读取失败，请检查网络后重试'
+        missing.set(path, reason)
+      }
     }
-    try {
-      const blob = await fetchAttachment?.(src)
-      if (blob?.size) assets.set(path, blob)
-      else missing.push(path)
-    } catch {
-      missing.push(path)
+  }))
+  if (missing.size) {
+    const titles = new Map(tables.notes.map(note => [note.id, note.title]))
+    const samples = new Set(needed.filter(path => missing.has(path)).slice(0, 4))
+    const references = new Map()
+    for (const record of [...tables.notes, ...tables.note_versions, ...tables.editor_drafts]) {
+      for (const path of attachmentPaths([record])) {
+        if (samples.has(path) && !references.has(path)) references.set(path, titles.get(draftNoteId(record)))
+      }
     }
+    const details = [...samples].map(path => {
+      const title = references.get(path) || '无标题笔记'
+      return `「${title.slice(0, 60)}」/${path.split('/').at(-1)}：${missing.get(path)}`
+    })
+    throw new Error(`有 ${missing.size} 个引用附件暂不可用。${details.join('；')}。请登录来源账号或联网后重试。`)
   }
-  if (missing.length) throw new Error(`有 ${missing.length} 个引用附件暂不可用。请登录来源账号或联网后重试。`)
   return writeBackupArchive(tables, assets)
 }
 
@@ -76,21 +92,65 @@ export async function readBackup(file) {
   return { tables: { notebooks: data.notebooks, notes: data.notes }, attachments: [], complete: false }
 }
 
-export function inspectBackupConflicts(db, backup) {
-  return db.transaction('r', db.notes, db.notebooks, db.note_versions, db.editor_drafts, db.backup_files,
-    () => backupConflicts(db, backup.tables, backup.attachments))
+const receiptKey = archiveId => `backup-restore:${archiveId}`
+
+async function previousRestore(db, backup) {
+  const receipt = backup.archiveId ? (await db.settings.get(receiptKey(backup.archiveId)))?.value : null
+  const available = async (table, rows = []) => {
+    const records = await table.bulkGet(rows.map(([, id]) => id))
+    return new Map(rows.filter((_, index) => records[index] && !records[index].purged_at &&
+      !(table === db.notebooks && records[index].deleted_at)))
+  }
+  return {
+    notes: await available(db.notes, receipt?.notes),
+    notebooks: await available(db.notebooks, receipt?.notebooks),
+  }
+}
+
+export async function inspectBackupRestore(db, backup) {
+  return db.transaction('r', db.notes, db.notebooks, db.note_versions, db.editor_drafts, db.backup_files, db.settings, async () => {
+    const prior = await previousRestore(db, backup)
+    const pending = {
+      ...backup.tables,
+      notes: backup.tables.notes.filter(note => !prior.notes.has(note.id)),
+      notebooks: backup.tables.notebooks.filter(book => !prior.notebooks.has(book.id)),
+    }
+    const conflicts = pending.notes.length ? await backupConflicts(db, pending, backup.attachments) : []
+    return { conflicts, skipped: prior.notes.size }
+  })
+}
+
+export async function inspectBackupConflicts(db, backup) {
+  return (await inspectBackupRestore(db, backup)).conflicts
 }
 
 export async function restoreBackup(backup, db = localDatabase) {
   const { tables, attachments, complete } = backup
-  const copies = await db.transaction('rw', [...BACKUP_TABLES.map(name => db.table(name)), db.backup_files, db.settings], async () => {
-    const copies = await restoreBackupTables(db, tables, attachments)
+  return db.transaction('rw', [...BACKUP_TABLES.map(name => db.table(name)), db.backup_files, db.settings], async () => {
+    const prior = await previousRestore(db, backup)
+    const skipNotes = prior.notes.size
+    const books = tables.notebooks.length - prior.notebooks.size
+    const notes = tables.notes.length - skipNotes
+    if (backup.archiveId && !notes && !books && skipNotes) {
+      return { notebooks: 0, notes: 0, versions: 0, drafts: 0, attachments: 0, skipped: skipNotes }
+    }
+    const restored = await restoreBackupTables(db, tables, attachments, prior.notes, prior.notebooks)
+    if (backup.archiveId) await db.settings.put({
+      key: receiptKey(backup.archiveId),
+      value: { notes: [...restored.notes], notebooks: [...restored.notebooks] },
+    })
     await invalidateDownloadState(db)
-    return copies
+    return {
+      notebooks: books, notes,
+      ...(complete ? {
+        versions: tables.note_versions.filter(version => !prior.notes.has(version.note_id)).length,
+        drafts: tables.editor_drafts.filter(draft => !prior.notes.has(draftNoteId(draft))).length,
+        attachments: restored.attachments,
+      } : {}),
+      ...(restored.copies ? { copies: restored.copies } : {}),
+      ...(skipNotes ? { skipped: skipNotes } : {}),
+    }
   })
-  return { notebooks: tables.notebooks.length, notes: tables.notes.length,
-    ...(complete ? { versions: tables.note_versions.length, drafts: tables.editor_drafts.length, attachments: attachments.length } : {}),
-    ...(copies ? { copies } : {}) }
 }
 
 export async function importBackup(file, db = localDatabase) {
