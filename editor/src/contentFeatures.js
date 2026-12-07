@@ -50,7 +50,8 @@ export function preserveCellWidths(Cell) {
       return { ...this.parent?.(), colwidth: {
         default: null,
         parseHTML: element => {
-          const saved = element.getAttribute('data-colwidth')
+          // Older Windows notes store widths in the colwidth attribute.
+          const saved = element.getAttribute('data-colwidth') || element.getAttribute('colwidth')
           if (saved) return saved.split(',').map(Number)
           const pixels = value => /^\d+(?:\.\d+)?(?:px)?$/.test(value || '') ? Number.parseFloat(value) : null
           const span = element.colSpan || 1
