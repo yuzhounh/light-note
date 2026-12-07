@@ -40,7 +40,7 @@ public sealed record AppSettings
     public bool MarkdownAutoFormat { get; init; } = true;
 
     /// <summary>粘贴外部内容后，在其后追加一行“来源：…”（网页链接、文档名或软件名）。</summary>
-    public bool RecordPasteSource { get; init; } = true;
+    public bool RecordPasteSource { get; init; }
 
     public bool NoteSortByUpdated { get; init; } = true;
 

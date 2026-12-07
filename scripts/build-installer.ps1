@@ -1,6 +1,7 @@
 ﻿param(
     [string]$Version,
-    [string]$Configuration = "Release"
+    [string]$Configuration = "Release",
+    [switch]$UpdateDaily
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,17 +50,14 @@ dotnet publish $projectPath `
     --configuration $Configuration `
     --runtime win-x64 `
     --self-contained true `
+    -p:WindowsAppSDKSelfContained=true `
     --output $publishDirectory `
     -p:Version=$Version
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish 失败，退出代码：$LASTEXITCODE"
 }
 
-$devScript = Join-Path $PSScriptRoot "build-dev.ps1"
-if (Test-Path -LiteralPath $devScript) {
-    Write-Host "正在同步更新当前开发版 (artifacts/development/current/win-x64)..."
-    & $devScript
-}
+& (Join-Path $PSScriptRoot 'assert-daily-package.ps1') -PackageDirectory $publishDirectory
 
 $isccCommand = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
 $isccPath = if ($isccCommand) {
@@ -93,3 +91,8 @@ Write-Host "正在打包便携版：$portableZipPath..."
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 [System.IO.Compression.ZipFile]::CreateFromDirectory($publishDirectory, $portableZipPath)
 Write-Host "便携版已生成：$portableZipPath"
+
+# Packaging does not authorize daily installation. Reuse the exact published package when requested.
+if ($UpdateDaily) {
+    & (Join-Path $PSScriptRoot 'install-daily-update.ps1') -SourceDirectory $publishDirectory
+}

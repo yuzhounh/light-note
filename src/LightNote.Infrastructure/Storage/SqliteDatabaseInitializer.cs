@@ -73,6 +73,8 @@ public sealed class SqliteDatabaseInitializer(
             logger.Info($"Applied database migration {NotebookGroupsMigrationId}.");
         }
 
+        if (!await MigrationExistsAsync(connection, transaction, "0008_windows_content", cancellationToken))
+            await FeatureSchema.ApplyAsync(connection, transaction, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
     }
 

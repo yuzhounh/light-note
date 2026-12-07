@@ -1,4 +1,5 @@
 import MarkdownIt from 'markdown-it'
+import { pastePlainText } from './links.js'
 
 export const ATTACHMENT_HOST = 'lightnote.attachments'
 
@@ -323,7 +324,8 @@ export function createPasteProps({ onImages }) {
 
       if (plainTextPaste) {
         plainTextPaste = false
-        return false
+        event.preventDefault()
+        return pastePlainText(view, event.clipboardData?.getData('text/plain') || '')
       }
 
       const html = convertPastedText(

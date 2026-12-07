@@ -149,8 +149,8 @@ public partial class App : System.Windows.Application
         {
             logger.Error("LightNote failed to start.", exception);
             MessageBox.Show(
-                $"LightNote 无法启动。错误详情已写入日志。\n\n{exception.Message}",
-                "LightNote",
+                $"Light Note 无法启动。错误详情已写入日志。\n\n{exception.Message}",
+                "Light Note",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
             Shutdown(-1);
@@ -269,7 +269,7 @@ public partial class App : System.Windows.Application
         await repository.UpsertAsync(new Note
         {
             Id = smokeTestId,
-            Title = "欢迎使用 LightNote",
+            Title = "欢迎使用 Light Note",
             BodyJson = "{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"这是 SQLite 与 WebView2 双向通信测试笔记。\"}]}]}",
             BodyHtml = "<p>这是 SQLite 与 WebView2 双向通信测试笔记。</p>",
             BodyText = "这是 SQLite 与 WebView2 双向通信测试笔记。",
@@ -285,7 +285,7 @@ public partial class App : System.Windows.Application
         logger.Error("Unhandled UI exception.", args.Exception);
         MessageBox.Show(
             "发生了未处理的界面错误，详情已写入日志。",
-            "LightNote",
+            "Light Note",
             MessageBoxButton.OK,
             MessageBoxImage.Error);
         args.Handled = true;

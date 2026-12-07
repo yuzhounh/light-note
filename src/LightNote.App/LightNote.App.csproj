@@ -3,6 +3,9 @@
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <AssemblyName>LightNote</AssemblyName>
+    <AssemblyTitle>Light Note</AssemblyTitle>
+    <Product>Light Note</Product>
+    <Description>Light Note - 轻量笔记</Description>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <SupportedOSPlatformVersion>10.0.17763.0</SupportedOSPlatformVersion>
     <RuntimeIdentifier Condition="'$(RuntimeIdentifier)' == ''">win-x64</RuntimeIdentifier>
@@ -38,6 +41,8 @@
 
   <ItemGroup>
     <Content Include="Editor\**\*" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="..\..\docs\AngleSharp License.txt" Link="Third Party Notices\AngleSharp License.txt"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Resource Include="..\..\images\pen-note-icon-green.ico" Link="Assets\pen-note-icon-green.ico" />
   </ItemGroup>
 

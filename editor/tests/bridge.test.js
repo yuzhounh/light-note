@@ -58,6 +58,261 @@ function requestContext(app, editor, selector, position) {
   return app.window.lightNoteEditor.contextMenu.read()
 }
 
+test('the WebView reports pending body revisions before serializing their snapshot', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p>Before</p>')
+  assert.equal(app.messages.find(message => message.type === 'editor.ready').payload.pendingEdits, true)
+  assert.equal(app.window.lightNoteEditor.getSnapshot(), null)
+  assert.equal(app.messages.filter(message => message.type === 'note.editPending').length, 0)
+  editor.commands.insertContent('A')
+  editor.commands.insertContent('B')
+  const pending = app.messages.filter(message => message.type === 'note.editPending')
+  assert.equal(pending.length, 1)
+  assert.deepEqual(Object.keys(pending[0].payload), ['revision'])
+  const snapshot = app.window.lightNoteEditor.getSnapshot()
+  assert.ok(snapshot.revision > pending[0].payload.revision)
+  assert.match(snapshot.text, /AB/)
+  assert.equal(app.window.lightNoteEditor.getSnapshot(), null)
+  editor.commands.insertContent('C')
+  assert.ok(app.messages.findLast(message => message.type === 'note.editPending').payload.revision > snapshot.revision)
+})
+
+test('file cards persist metadata, open through the host, provide file actions and undo removal', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p>before</p>')
+  assert.equal(editor.schema.nodes.doc.contentMatch.defaultType.name, 'paragraph')
+  editor.commands.setTextSelection(7)
+  const file = { id: 'synthetic-file', src: 'https://lightnote.attachments/ab/file.csv', name: '原始报告.csv', mimeType: 'text/csv', size: 123 }
+  app.send('file.created', { noteId: 'note-1', file })
+  await delay(20)
+  const saved = app.window.lightNoteEditor.getSnapshot()
+  assert.equal(editor.view.dom.querySelector('.file-attachment').textContent.includes(file.name), true)
+  assert.equal(editor.getText().includes(file.name), true)
+  const open = new app.window.MouseEvent('click', { button: 0, cancelable: true })
+  Object.defineProperty(open, 'target', { value: editor.view.dom.querySelector('.file-attachment') })
+  editor.options.editorProps.handleClick(editor.view, 0, open)
+  assert.equal(app.messages.findLast(message => message.type === 'file.open').payload.id, file.id)
+  let position
+  editor.state.doc.descendants((node, pos) => { if (node.type.name === 'fileAttachment') position = pos })
+  const context = requestContext(app, editor, '.file-attachment', position)
+  assert.equal(context.fileId, file.id)
+  assert.ok(context.items.find(item => item.id === 'file.save'))
+  assert.ok(app.window.lightNoteEditor.contextMenu.run(context.id, 'object.delete'))
+  assert.equal(Boolean(editor.view.dom.querySelector('.file-attachment')), false)
+  editor.commands.undo()
+  assert.equal(editor.view.dom.querySelector('.file-attachment')?.getAttribute('data-id'), file.id)
+  await app.load('<p>other</p>', 'other')
+  app.send('file.created', { noteId: 'note-1', file })
+  assert.equal(Boolean(editor.view.dom.querySelector('.file-attachment')), false)
+  await app.load(saved.html, 'reopened')
+  assert.equal(editor.getJSON().content.find(node => node.type === 'fileAttachment').attrs.name, file.name)
+})
+
+test('working copies retain colors, paragraph layout, spaces and explicit table column widths', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p style="text-align:right;line-height:1.7;margin-top:12px"><span style="color:#123456;font-size:18px">保留  空格</span></p>' +
+    '<table style="width:300px;border:2px solid red"><colgroup><col width="120"><col width="180"></colgroup><tbody><tr><td style="background-color:#ffff00"><p>A</p></td><td><p>B</p></td></tr></tbody></table>')
+  await delay(30)
+  const first = editor.view.dom.querySelector('p')
+  assert.equal(first.style.textAlign, 'right')
+  assert.equal(first.style.lineHeight, '1.7')
+  assert.equal(first.querySelector('span').style.color, 'rgb(18, 52, 86)')
+  assert.equal(first.textContent, '保留  空格')
+  const table = editor.getJSON().content.find(node => node.type === 'table')
+  assert.deepEqual(Array.from(table.content[0].content[0].attrs.colwidth), [120])
+  assert.deepEqual(Array.from(table.content[0].content[1].attrs.colwidth), [180])
+  assert.equal(editor.view.dom.querySelector('table').style.borderTopWidth, '2px')
+  const saved = editor.getHTML()
+  await app.load('<p>other</p>', 'other')
+  await app.load(saved, 'reopened')
+  assert.equal(editor.view.dom.querySelector('p').style.textAlign, 'right')
+  assert.equal(editor.view.dom.querySelector('p').textContent, '保留  空格')
+  assert.equal(editor.getHTML(), saved)
+})
+
+test('opening and initializing table layout alone never reports an edit or changes source text', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<table><tbody><tr><td><p>https://example.com </p></td><td><p>原始内容</p></td></tr></tbody></table>')
+  await delay(250)
+  assert.equal(app.messages.some(message => message.type === 'note.changed'), false)
+  assert.equal(app.window.lightNoteEditor.getSnapshot(), null)
+  assert.equal(Boolean(editor.view.dom.querySelector('a')), false)
+  assert.ok(editor.getJSON().content[0].content[0].content[0].attrs.colwidth)
+  editor.commands.insertContent('实际编辑')
+  assert.ok(app.window.lightNoteEditor.getSnapshot())
+})
+
+function typeText(editor, value) {
+  for (const text of value) {
+    const { from, to } = editor.state.selection
+    if (!editor.view.someProp('handleTextInput', handler => handler(editor.view, from, to, text)))
+      editor.view.dispatch(editor.state.tr.insertText(text, from, to))
+  }
+}
+
+function pasteText(app, editor, text, plain = false) {
+  if (plain) editor.view.dom.dispatchEvent(new app.window.KeyboardEvent('keydown', {
+    key: 'v', code: 'KeyV', ctrlKey: true, shiftKey: true, bubbles: true,
+  }))
+  const event = new app.window.Event('paste', { bubbles: true, cancelable: true })
+  event.clipboardData = { items: [], getData: type => type === 'text/plain' ? text : '' }
+  editor.view.dom.dispatchEvent(event)
+}
+
+test('typing URLs and emails links only the completed token and leaves subsequent prose plain', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p></p>')
+  for (const [i, address, href] of [
+    [0, 'https://myaccount.google.com/security-checkup/1', 'https://myaccount.google.com/security-checkup/1'],
+    [1, 'www.example.com', 'https://www.example.com'],
+    [2, 'jxbaby2026@gmail.com', 'mailto:jxbaby2026@gmail.com'],
+  ]) {
+    await app.load('<p></p>', `typing-${i}`)
+    typeText(editor, '参考 ' + address)
+    assert.equal(editor.view.dom.querySelector('a'), null)
+    typeText(editor, ' 后续')
+    const link = editor.view.dom.querySelector('a')
+    assert.equal(link?.getAttribute('href'), href)
+    assert.equal(link.textContent, address)
+    assert.equal(editor.getText(), '参考 ' + address + ' 后续')
+  }
+})
+
+test('Enter, Chinese punctuation and balanced URL parentheses produce exact link boundaries', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p></p>')
+  for (const [i, value, label] of [
+    [0, 'https://example.com， ', 'https://example.com'],
+    [1, 'https://example.com。 ', 'https://example.com'],
+    [2, 'https://example.com/test_(123) ', 'https://example.com/test_(123)'],
+    [3, '(https://example.com) ', 'https://example.com'],
+    [4, 'https://example.com, ', 'https://example.com'],
+  ]) {
+    await app.load('<p></p>', `punctuation-${i}`)
+    typeText(editor, value)
+    assert.equal(editor.view.dom.querySelector('a')?.textContent, label, value)
+    assert.equal(editor.view.dom.querySelector('a')?.getAttribute('href'), label)
+  }
+  await app.load('<p></p>', 'enter-link')
+  typeText(editor, 'https://example.org')
+  editor.view.dom.dispatchEvent(new app.window.KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true, cancelable: true }))
+  assert.equal(editor.view.dom.querySelector('a')?.textContent, 'https://example.org')
+  typeText(editor, 'new paragraph')
+  assert.equal(editor.state.doc.child(1).textContent, 'new paragraph')
+  assert.equal(editor.view.dom.querySelectorAll('a').length, 1)
+})
+
+test('ordinary paste links multiple URLs and emails, retains punctuation and undoes in one step', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p>开始 </p>')
+  editor.commands.setTextSelection(4)
+  const original = editor.getHTML()
+  pasteText(app, editor, 'https://example.com，说明\nwww.example.org\njxbaby2026@gmail.com')
+  assert.deepEqual([...editor.view.dom.querySelectorAll('a')].map(a => a.getAttribute('href')),
+    ['https://example.com', 'https://www.example.org', 'mailto:jxbaby2026@gmail.com'])
+  assert.match(editor.getText(), /，说明/)
+  const pasted = editor.getHTML()
+  assert.ok(editor.commands.undo())
+  assert.equal(editor.getHTML(), original)
+  assert.ok(editor.commands.redo())
+  assert.equal(editor.getHTML(), pasted)
+})
+
+test('plain paste via shortcut or menu never links and removing a link survives more spaces', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p></p>')
+  pasteText(app, editor, 'https://example.com \njxbaby2026@gmail.com ', true)
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  typeText(editor, ' ')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<p></p>', 'menu-plain')
+  let context = requestContext(app, editor, 'p', 1)
+  app.window.lightNoteEditor.contextMenu.run(context.id, 'paste.plain', 'https://example.com ')
+  typeText(editor, ' ')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<p><a href="https://example.com">https://example.com</a></p>', 'remove-link')
+  context = requestContext(app, editor, 'a', 5)
+  assert.ok(app.window.lightNoteEditor.contextMenu.run(context.id, 'link.remove'))
+  editor.commands.setTextSelection(editor.state.doc.content.size - 1)
+  typeText(editor, '  ')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+})
+
+test('links can be added to formatted selections or inserted at the caret and survive reopening', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p><strong>安全检查</strong> 后续</p>')
+  editor.commands.setTextSelection({ from: 1, to: 5 })
+  let context = requestContext(app, editor, 'strong', 2)
+  const bridge = app.window.lightNoteEditor.contextMenu
+  assert.equal(context.selectedText, '安全检查')
+  assert.equal(context.items.find(item => item.id === 'link.add').shortcut, 'Ctrl+K')
+  assert.ok(bridge.run(context.id, 'link.add', { href: 'https://example.com' }))
+  assert.equal(editor.view.dom.querySelector('a').textContent, '安全检查')
+  assert.equal(editor.view.dom.querySelector('strong').textContent, '安全检查')
+  assert.ok(editor.commands.undo())
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<p></p>', 'insert-link')
+  context = requestContext(app, editor, 'p', 1)
+  assert.ok(bridge.run(context.id, 'link.add', { href: 'mailto:jxbaby2026@gmail.com', text: '联系我' }))
+  typeText(editor, ' 后续')
+  const saved = app.window.lightNoteEditor.getSnapshot()
+  assert.equal(editor.view.dom.querySelector('a').textContent, '联系我')
+  assert.match(JSON.stringify(saved.json), /mailto:jxbaby2026@gmail.com/)
+  await app.load('<p>other</p>', 'other')
+  await app.load(saved.html, 'insert-link')
+  assert.equal(editor.view.dom.querySelector('a')?.getAttribute('href'), 'mailto:jxbaby2026@gmail.com')
+  assert.equal(editor.getText(), '联系我 后续')
+  context = requestContext(app, editor, 'p', editor.state.doc.content.size - 1)
+  assert.ok(bridge.run(context.id, 'link.add', { href: 'www.example.org' }))
+  assert.equal(editor.view.dom.querySelectorAll('a')[1]?.textContent, 'https://www.example.org')
+  await app.load('<p></p>', 'default-email-label')
+  context = requestContext(app, editor, 'p', 1)
+  assert.ok(bridge.run(context.id, 'link.add', { href: 'mailto:jxbaby2026@gmail.com' }))
+  assert.equal(editor.view.dom.querySelector('a').textContent, 'jxbaby2026@gmail.com')
+})
+
+test('Ctrl+K requests add or edit with a stable selection; stale and read-only commands are rejected', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p>plain <a href="https://example.com">label</a></p>')
+  const shortcut = () => editor.view.dom.dispatchEvent(new app.window.KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }))
+  editor.commands.setTextSelection({ from: 1, to: 6 })
+  shortcut()
+  let context = app.messages.findLast(message => message.type === 'editor.linkDialog').payload
+  assert.equal(context.selectedText, 'plain')
+  assert.equal(context.link, undefined)
+  editor.commands.setTextSelection(8)
+  shortcut()
+  context = app.messages.findLast(message => message.type === 'editor.linkDialog').payload
+  assert.equal(context.link, 'https://example.com')
+  assert.equal(app.window.lightNoteEditor.contextMenu.run(context.id, 'link.edit', 'javascript:alert(1)'), false)
+  await app.load('<p>other</p>', 'other')
+  assert.equal(app.window.lightNoteEditor.contextMenu.run(context.id, 'link.edit', 'https://example.org'), false)
+  await app.load('<p>readonly</p>', 'readonly', true)
+  context = requestContext(app, editor, 'p', 2)
+  assert.equal(context.items.find(item => item.id === 'link.add').enabled, false)
+  assert.equal(app.window.lightNoteEditor.contextMenu.run(context.id, 'link.add', { href: 'https://example.org' }), false)
+})
+
+test('filenames, code and math remain literal; disabled Markdown auto format still allows URL linking', async t => {
+  const app = await openEditor(t)
+  const editor = await app.load('<p></p>')
+  typeText(editor, 'report.pdf test.py example.com ')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<pre><code></code></pre>', 'code')
+  typeText(editor, 'https://example.com ')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<p><code>https://example.com</code></p>', 'inline-code')
+  editor.commands.setTextSelection(8)
+  typeText(editor, ' ')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<p><span data-type="inline-math" data-latex="https://example.com"></span></p>', 'math')
+  assert.equal(editor.view.dom.querySelector('a'), null)
+  await app.load('<p></p>', 'markdown-off')
+  app.send('editor.settings', { markdownAutoFormat: false })
+  typeText(editor, 'https://example.com ')
+  assert.equal(editor.view.dom.querySelector('a')?.getAttribute('href'), 'https://example.com')
+})
+
 test('native context preserves a selected phrase and moves the caret for a click outside it', async t => {
   const app = await openEditor(t)
   const editor = await app.load('<p>abcdef</p><p>second</p>')

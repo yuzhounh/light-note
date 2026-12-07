@@ -34,12 +34,17 @@ internal static class NativeUiTestRunner
                     new CaretScrollingTests().VerifyCaretScrolling();
                     break;
                 case "editor-menu":
+                case "preserved-reader":
                     var dispatcher = System.Windows.Threading.Dispatcher.CurrentDispatcher;
                     SynchronizationContext.SetSynchronizationContext(new System.Windows.Threading.DispatcherSynchronizationContext(dispatcher));
                     Exception? menuFailure = null;
                     dispatcher.BeginInvoke(new Action(async () =>
                     {
-                        try { await new EditorContextMenuTests().VerifyAsync(); }
+                        try
+                        {
+                            if (args[0] == "preserved-reader") await new OriginalReaderTests().VerifyAsync();
+                            else await new EditorContextMenuTests().VerifyAsync();
+                        }
                         catch (Exception exception) { menuFailure = exception; }
                         finally { dispatcher.BeginInvokeShutdown(System.Windows.Threading.DispatcherPriority.Background); }
                     }));

@@ -86,6 +86,9 @@ public sealed partial class MainViewModel(
     private string _syncStatus = "同步未配置";
 
     [ObservableProperty]
+    private int _localOnlyNoteCount;
+
+    [ObservableProperty]
     private bool _hasMoreNotes;
 
     [ObservableProperty]
@@ -154,10 +157,12 @@ public sealed partial class MainViewModel(
             case NotebookKind.TagRoot:
                 _tagSectionExpanded = !_tagSectionExpanded;
                 break;
+            case NotebookKind.User when item.Id is not null && item.HasChildren:
             case NotebookKind.Group when item.Id is not null:
-                if (!_expandedNotebookGroupIds.Remove(item.Id))
+                var expansionId = item.Kind == NotebookKind.User ? "book:" + item.Id : item.Id;
+                if (!_expandedNotebookGroupIds.Remove(expansionId))
                 {
-                    _expandedNotebookGroupIds.Add(item.Id);
+                    _expandedNotebookGroupIds.Add(expansionId);
                 }
                 break;
             default:
@@ -169,20 +174,13 @@ public sealed partial class MainViewModel(
 
     private void UpdateSidebarVisibility()
     {
+        var rows = Notebooks.ToDictionary(row => row.NavigationKey);
         foreach (var item in Notebooks)
         {
-            item.IsExpanded = item.Kind switch
-            {
-                NotebookKind.TagRoot => _tagSectionExpanded,
-                NotebookKind.Group => item.Id is not null && _expandedNotebookGroupIds.Contains(item.Id),
-                _ => false,
-            };
-            item.IsVisible = item.Kind switch
-            {
-                NotebookKind.User => item.GroupId is null || _expandedNotebookGroupIds.Contains(item.GroupId),
-                NotebookKind.Tag => _tagSectionExpanded,
-                _ => true,
-            };
+            item.IsExpanded = item.Kind == NotebookKind.TagRoot ? _tagSectionExpanded :
+                item.Id is not null && _expandedNotebookGroupIds.Contains(item.Kind == NotebookKind.User ? "book:" + item.Id : item.Id);
+            item.IsVisible = item.Kind == NotebookKind.Tag ? _tagSectionExpanded :
+                item.ParentKey is null || !rows.TryGetValue(item.ParentKey, out var parent) || (parent.IsVisible && parent.IsExpanded);
         }
     }
 
@@ -200,7 +198,8 @@ public sealed partial class MainViewModel(
     public async Task CreateNotebookAsync(
         string name,
         CancellationToken cancellationToken = default,
-        string? groupId = null)
+        string? groupId = null,
+        string? parentNotebookId = null)
     {
         var normalizedName = name.Trim();
         if (string.IsNullOrWhiteSpace(normalizedName))
@@ -209,11 +208,11 @@ public sealed partial class MainViewModel(
         }
 
         var existing = Notebooks.FirstOrDefault(item =>
-            item.Kind == NotebookKind.User &&
+            item.Kind == NotebookKind.User && (parentNotebookId is not null || item.GroupId == groupId) && item.ParentNotebookId == parentNotebookId &&
             string.Equals(item.Name, normalizedName, StringComparison.CurrentCultureIgnoreCase));
         if (existing is not null)
         {
-            if (groupId is not null)
+            if (groupId is not null || parentNotebookId is not null)
             {
                 throw new InvalidOperationException("笔记本名称已经存在。");
             }
@@ -231,6 +230,7 @@ public sealed partial class MainViewModel(
         {
             Id = Guid.NewGuid().ToString(),
             Name = normalizedName,
+            ParentId = parentNotebookId,
             SortOrder = Notebooks.Count(item => item.Kind == NotebookKind.User),
             CreatedAt = now,
             UpdatedAt = now,
@@ -259,7 +259,9 @@ public sealed partial class MainViewModel(
         var notebooks = await notebookRepository.ListAsync(cancellationToken);
         var notebook = notebooks.FirstOrDefault(item => item.Id == notebookId)
             ?? throw new InvalidOperationException("笔记本已经不存在。");
-        if (notebooks.Any(item => item.Id != notebookId &&
+        var assignments = await notebookRepository.ListGroupAssignmentsAsync(cancellationToken);
+        if (notebooks.Any(item => item.Id != notebookId && item.ParentId == notebook.ParentId &&
+            assignments.GetValueOrDefault(item.Id) == assignments.GetValueOrDefault(notebook.Id) &&
             string.Equals(item.Name, normalizedName, StringComparison.CurrentCultureIgnoreCase)))
         {
             throw new InvalidOperationException("笔记本名称已经存在。");
@@ -317,7 +319,7 @@ public sealed partial class MainViewModel(
         NoteSaved?.Invoke(this, EventArgs.Empty);
     }
 
-    public async Task CreateNotebookGroupAsync(string name, CancellationToken cancellationToken = default)
+    public async Task CreateNotebookGroupAsync(string name, CancellationToken cancellationToken = default, string? parentId = null)
     {
         var normalizedName = name.Trim();
         if (string.IsNullOrWhiteSpace(normalizedName))
@@ -326,7 +328,7 @@ public sealed partial class MainViewModel(
         }
 
         var existing = Notebooks.FirstOrDefault(item =>
-            item.Kind == NotebookKind.Group &&
+            item.Kind == NotebookKind.Group && item.GroupId == parentId &&
             string.Equals(item.Name, normalizedName, StringComparison.CurrentCultureIgnoreCase));
         if (existing is not null)
         {
@@ -339,11 +341,13 @@ public sealed partial class MainViewModel(
         {
             Id = Guid.NewGuid().ToString(),
             Name = normalizedName,
+            ParentId = parentId,
             SortOrder = Notebooks.Count(item => item.Kind == NotebookKind.Group),
             CreatedAt = now,
             UpdatedAt = now,
         };
         await notebookRepository.UpsertGroupAsync(group, cancellationToken);
+        if (parentId is not null) _expandedNotebookGroupIds.Add(parentId);
         await ReloadNotebooksAsync(group.Id, cancellationToken);
         SelectedNotebook = Notebooks.First(item => item.Id == group.Id && item.Kind == NotebookKind.Group);
         EditorStatus = $"已创建笔记本组“{group.Name}”";
@@ -366,6 +370,7 @@ public sealed partial class MainViewModel(
         {
             Id = groupId,
             Name = normalizedName,
+            ParentId = group.GroupId,
             SortOrder = group.SortOrder,
             CreatedAt = now,
             UpdatedAt = now,
@@ -415,10 +420,15 @@ public sealed partial class MainViewModel(
             return;
         }
 
+        if (source.ParentId != target.ParentId)
+        {
+            await notebookRepository.SetParentAsync(sourceNotebookId, target.ParentId, cancellationToken);
+            source = source with { ParentId = target.ParentId };
+        }
         assignments.TryGetValue(sourceNotebookId, out var sourceGroupId);
         assignments.TryGetValue(targetNotebookId, out var targetGroupId);
 
-        if (sourceGroupId != targetGroupId)
+        if (target.ParentId is null && sourceGroupId != targetGroupId)
         {
             await notebookRepository.AssignToGroupAsync(sourceNotebookId, targetGroupId, cancellationToken);
             if (targetGroupId is null)
@@ -432,7 +442,7 @@ public sealed partial class MainViewModel(
         }
 
         var peers = notebooks
-            .Where(n => assignments.TryGetValue(n.Id, out var g) ? g == targetGroupId : targetGroupId == null)
+            .Where(n => n.ParentId == target.ParentId && (target.ParentId is not null || (assignments.TryGetValue(n.Id, out var g) ? g == targetGroupId : targetGroupId == null)))
             .OrderBy(n => n.SortOrder)
             .ThenBy(n => n.Name, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
@@ -483,6 +493,12 @@ public sealed partial class MainViewModel(
             return;
         }
 
+        if (source.ParentId != target.ParentId)
+        {
+            source = source with { ParentId = target.ParentId };
+            await notebookRepository.UpsertGroupAsync(source, cancellationToken);
+        }
+        groups = groups.Where(g => g.ParentId == target.ParentId).ToList();
         groups.RemoveAll(g => g.Id == sourceGroupId);
         var targetIndex = groups.FindIndex(g => g.Id == targetGroupId);
         if (targetIndex < 0)
@@ -512,10 +528,24 @@ public sealed partial class MainViewModel(
 
     public async Task RefreshAfterSyncAsync(CancellationToken cancellationToken = default)
     {
-        var selectedNotebookId = SelectedNotebook?.Id;
-        var selectedNoteId = SelectedNote?.Model.Id;
-        await ReloadNotebooksAsync(selectedNotebookId, cancellationToken);
-        await ReloadNotesAsync(selectedNoteId, cancellationToken);
+        await ReloadNotebooksAsync(cancellationToken: cancellationToken);
+        await ReloadNotesAsync(cancellationToken: cancellationToken, preserveLoadedWindow: true);
+    }
+
+    public async Task RefreshLocalScopeAsync(string noteId)
+    {
+        var stored = await noteRepository.GetAsync(noteId);
+        if (stored is null) return;
+        if (_knownNotes.TryGetValue(noteId, out var known))
+        {
+            _knownNotes[noteId] = known with { IsLocalOnly = stored.IsLocalOnly };
+        }
+        if (_pendingSaves.TryGetValue(noteId, out var pending))
+        {
+            pending.Note = pending.Note with { IsLocalOnly = stored.IsLocalOnly };
+        }
+        Notes.FirstOrDefault(item => item.Model.Id == noteId)?.UpdateLocalScope(stored.IsLocalOnly);
+        LocalOnlyNoteCount = await noteRepository.CountLocalOnlyAsync();
     }
 
     public async Task<IReadOnlyList<string>> GetSelectedTagNamesAsync(
@@ -1159,32 +1189,7 @@ public sealed partial class MainViewModel(
         {
             Notebooks.Add(new NotebookListItem(null, "未归类", NotebookKind.Unfiled));
         }
-        foreach (var group in groups)
-        {
-            Notebooks.Add(new NotebookListItem(
-                group.Id,
-                group.Name,
-                NotebookKind.Group,
-                SortOrder: group.SortOrder));
-            foreach (var notebook in notebooks.Where(item =>
-                         groupAssignments.TryGetValue(item.Id, out var groupId) && groupId == group.Id))
-            {
-                Notebooks.Add(new NotebookListItem(
-                    notebook.Id,
-                    notebook.Name,
-                    NotebookKind.User,
-                    group.Id,
-                    notebook.SortOrder) { NoteCount = notebook.NoteCount });
-            }
-        }
-        foreach (var notebook in notebooks.Where(item => !groupAssignments.ContainsKey(item.Id)))
-        {
-            Notebooks.Add(new NotebookListItem(
-                notebook.Id,
-                notebook.Name,
-                NotebookKind.User,
-                SortOrder: notebook.SortOrder) { NoteCount = notebook.NoteCount });
-        }
+        BuildNotebookTree(notebooks, groups, groupAssignments);
         if (tags.Count > 0)
         {
             Notebooks.Add(new NotebookListItem(null, "标签", NotebookKind.TagRoot));
@@ -1197,6 +1202,7 @@ public sealed partial class MainViewModel(
         {
             Notebooks.Add(new NotebookListItem(null, "回收站", NotebookKind.Trash));
         }
+        UpdateGroupNoteCounts();
         UpdateSidebarVisibility();
 
         SelectedNotebook = Notebooks.FirstOrDefault(item =>
@@ -1204,6 +1210,17 @@ public sealed partial class MainViewModel(
             ?? Notebooks.FirstOrDefault(item => item.Kind == currentKind)
             ?? Notebooks[0];
         _isInitializing = wasInitializing;
+    }
+
+    private void UpdateGroupNoteCounts()
+    {
+        var totals = new Dictionary<string, int>();
+        foreach (var row in Notebooks.Reverse())
+        {
+            var count = row.DirectNoteCount + totals.GetValueOrDefault(row.NavigationKey);
+            if (row.Kind is NotebookKind.User or NotebookKind.Group) row.NoteCount = count;
+            if (row.ParentKey is not null) totals[row.ParentKey] = totals.GetValueOrDefault(row.ParentKey) + count;
+        }
     }
 
     private async Task ReloadNotesSafelyAsync()
@@ -1221,7 +1238,8 @@ public sealed partial class MainViewModel(
 
     private async Task ReloadNotesAsync(
         string? preferredNoteId = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool preserveLoadedWindow = false)
     {
         var notebook = SelectedNotebook;
         if (notebook is null)
@@ -1233,31 +1251,71 @@ public sealed partial class MainViewModel(
         }
 
         var generation = Interlocked.Increment(ref _reloadGeneration);
+        var searchQuery = SearchQuery;
+        var keepWindow = preserveLoadedWindow && _loadedNotesNotebook?.NavigationKey == notebook.NavigationKey;
+        var windowSize = keepWindow ? Math.Max(NotePageSize, Notes.Count) : NotePageSize;
+        var loadedItems = new List<NoteListItem>();
+        var loadedIds = new HashSet<string>();
+        var offset = 0;
+        string? selectionToFind = null;
+        bool hasMore;
+        do
+        {
+            var pageSize = offset < windowSize ? Math.Min(NotePageSize, windowSize - offset) : NotePageSize;
+            var page = await LoadNoteItemsAsync(notebook, offset, pageSize + 1, cancellationToken);
+            if (generation != _reloadGeneration || SelectedNotebook != notebook || SearchQuery != searchQuery)
+            {
+                return;
+            }
+
+            foreach (var item in page.Take(pageSize))
+            {
+                if (loadedIds.Add(item.Model.Id)) loadedItems.Add(item);
+            }
+            offset += pageSize;
+            hasMore = page.Count > pageSize;
+
+            // New or reordered notes can push the selection beyond the previous window.
+            if (keepWindow && hasMore && offset == windowSize &&
+                SelectedNote?.Model.Id is { } outOfWindowId && !loadedIds.Contains(outOfWindowId))
+            {
+                var stored = await noteRepository.GetAsync(outOfWindowId, cancellationToken);
+                var deletedOnly = notebook.Kind == NotebookKind.Trash && string.IsNullOrWhiteSpace(searchQuery);
+                if (stored is not null && (stored.DeletedAt is not null) == deletedOnly)
+                {
+                    selectionToFind = outOfWindowId;
+                }
+            }
+        } while (hasMore && (offset < windowSize ||
+            (selectionToFind is not null && !loadedIds.Contains(selectionToFind))));
+
+        if (selectionToFind is not null && !loadedIds.Contains(selectionToFind) && loadedItems.Count > windowSize)
+        {
+            loadedItems.RemoveRange(windowSize, loadedItems.Count - windowSize);
+            hasMore = true;
+        }
+
         var notebooksTask = notebookRepository.ListAsync(cancellationToken);
         var totalCountTask = CountNotesForHeadingAsync(notebook, cancellationToken);
-        var page = await LoadNoteItemsAsync(
-            notebook,
-            0,
-            NotePageSize + 1,
-            cancellationToken);
+        var localOnlyCountTask = noteRepository.CountLocalOnlyAsync(cancellationToken);
         var totalCount = await totalCountTask;
         var notebookCounts = (await notebooksTask).ToDictionary(item => item.Id, item => item.NoteCount);
-        var loadedItems = page.Take(NotePageSize).ToArray();
-        var hasMore = page.Count > NotePageSize;
-        if (generation != _reloadGeneration || SelectedNotebook != notebook)
+        var localOnlyCount = await localOnlyCountTask;
+        if (generation != _reloadGeneration || SelectedNotebook != notebook || SearchQuery != searchQuery)
         {
             return;
         }
 
         foreach (var item in Notebooks.Where(item => item.Kind == NotebookKind.User))
         {
-            item.NoteCount = notebookCounts.GetValueOrDefault(item.Id!);
+            item.DirectNoteCount = notebookCounts.GetValueOrDefault(item.Id!);
         }
+        UpdateGroupNoteCounts();
 
-        var selectedId = preferredNoteId ?? (_loadedNotesNotebook == notebook ? SelectedNote?.Model.Id : null);
+        var selectedId = preferredNoteId ?? (keepWindow || _loadedNotesNotebook == notebook ? SelectedNote?.Model.Id : null);
         _loadedNotesNotebook = notebook;
         var existingItems = Notes.ToDictionary(item => item.Model.Id);
-        var refreshedItems = new List<NoteListItem>(loadedItems.Length);
+        var refreshedItems = new List<NoteListItem>(loadedItems.Count);
         foreach (var incoming in loadedItems)
         {
             _knownNotes[incoming.Model.Id] = incoming.Model;
@@ -1283,6 +1341,7 @@ public sealed partial class MainViewModel(
         }
 
         HasMoreNotes = hasMore;
+        LocalOnlyNoteCount = localOnlyCount;
         _notesTotalCount = totalCount;
         OnPropertyChanged(nameof(NotesHeading));
         var selected = Notes.FirstOrDefault(item => item.Model.Id == selectedId) ?? Notes.FirstOrDefault();
@@ -1309,25 +1368,16 @@ public sealed partial class MainViewModel(
     /// <summary>
     /// 选中笔记本、笔记本组或“未归类”时，搜索只在其中进行；其余视图（全部、最近、标签等）搜索全部笔记。
     /// </summary>
-    private async Task<(IReadOnlyList<string>? NotebookIds, bool UnfiledOnly)> GetSearchScopeAsync(
-        NotebookListItem notebook,
-        CancellationToken cancellationToken)
+    private Task<(IReadOnlyList<string>? NotebookIds, bool UnfiledOnly)> GetSearchScopeAsync(
+        NotebookListItem notebook, CancellationToken cancellationToken)
     {
-        switch (notebook.Kind)
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult<(IReadOnlyList<string>?, bool)>(notebook.Kind switch
         {
-            case NotebookKind.User when notebook.Id is not null:
-                return ([notebook.Id], false);
-            case NotebookKind.Group when notebook.Id is not null:
-                var members = (await notebookRepository.ListGroupAssignmentsAsync(cancellationToken))
-                    .Where(item => item.Value == notebook.Id)
-                    .Select(item => item.Key)
-                    .ToArray();
-                return (members, false);
-            case NotebookKind.Unfiled:
-                return (null, true);
-            default:
-                return (null, false);
-        }
+            NotebookKind.User or NotebookKind.Group => (ScopedNotebookIds(notebook), false),
+            NotebookKind.Unfiled => (null, true),
+            _ => (null, false),
+        });
     }
 
     /// <summary>搜索范围的名称，仅在范围被限定时有值。</summary>
@@ -1355,7 +1405,7 @@ public sealed partial class MainViewModel(
                 unfiledOnly);
             var rawNotes = hits.Select(hit =>
                 _pendingSaves.TryGetValue(hit.Note.Id, out var pending)
-                    ? pending.Note
+                    ? pending.Note with { IsLocalOnly = hit.Note.IsLocalOnly }
                     : hit.Note).ToList();
             return hits.Select((hit, i) =>
             {
@@ -1372,12 +1422,9 @@ public sealed partial class MainViewModel(
             NotebookKind.Tag when notebook.Id is not null =>
                 await noteRepository.ListByTagAsync(
                     notebook.Id, limit, offset, cancellationToken),
-            NotebookKind.Group when notebook.Id is not null =>
+            NotebookKind.User or NotebookKind.Group when notebook.Id is not null =>
                 await noteRepository.ListByNotebookIdsAsync(
-                    (await notebookRepository.ListGroupAssignmentsAsync(cancellationToken))
-                        .Where(item => item.Value == notebook.Id)
-                        .Select(item => item.Key)
-                        .ToArray(),
+                    ScopedNotebookIds(notebook),
                     limit,
                     offset,
                     cancellationToken),
@@ -1391,10 +1438,9 @@ public sealed partial class MainViewModel(
         };
         var resolvedNotes = notes.Select(storedNote =>
             _pendingSaves.TryGetValue(storedNote.Id, out var pending)
-                ? pending.Note
+                ? pending.Note with { IsLocalOnly = storedNote.IsLocalOnly }
                 : storedNote).ToList();
-        var isMultiNotebook = notebook.Kind != NotebookKind.User &&
-                              resolvedNotes.Select(n => n.NotebookId ?? "").Distinct().Count() > 1;
+        var isMultiNotebook = resolvedNotes.Select(n => n.NotebookId ?? "").Distinct().Count() > 1;
         return resolvedNotes.Select(note =>
         {
             var nbName = GetNotebookName(note.NotebookId);
@@ -1414,15 +1460,9 @@ public sealed partial class MainViewModel(
             NotebookKind.Unfiled =>
                 await noteRepository.CountAsync(
                     null, allNotebooks: false, deletedOnly: false, cancellationToken: cancellationToken),
-            NotebookKind.User when notebook.Id is not null =>
-                await noteRepository.CountAsync(
-                    notebook.Id, allNotebooks: false, deletedOnly: false, cancellationToken: cancellationToken),
-            NotebookKind.Group when notebook.Id is not null =>
+            NotebookKind.User or NotebookKind.Group when notebook.Id is not null =>
                 await noteRepository.CountByNotebookIdsAsync(
-                    (await notebookRepository.ListGroupAssignmentsAsync(cancellationToken))
-                        .Where(item => item.Value == notebook.Id)
-                        .Select(item => item.Key)
-                        .ToArray(),
+                    ScopedNotebookIds(notebook),
                     cancellationToken),
             _ => null,
         };
@@ -1741,7 +1781,9 @@ public sealed class NoteListItem : ObservableObject
 
     public void RefreshDateLabel() => OnPropertyChanged(nameof(DateLabel));
 
-    public bool IsUnsynced => Model.SyncState == SyncState.Dirty;
+    public bool IsLocalOnly => Model.IsLocalOnly;
+
+    public bool IsUnsynced => !IsLocalOnly && Model.SyncState == SyncState.Dirty;
 
     public string? NotebookName { get; private set; }
 
@@ -2082,6 +2124,15 @@ public sealed class NoteListItem : ObservableObject
         OnPropertyChanged(nameof(MatchQuery));
     }
 
+    public void UpdateLocalScope(bool isLocalOnly)
+    {
+        if (Model.IsLocalOnly == isLocalOnly) return;
+        Model = Model with { IsLocalOnly = isLocalOnly };
+        OnPropertyChanged(nameof(Model));
+        OnPropertyChanged(nameof(IsLocalOnly));
+        OnPropertyChanged(nameof(IsUnsynced));
+    }
+
     public void Update(Note updatedNote, string? notebookName = null, bool? showNotebookBadge = null)
     {
         Model = updatedNote;
@@ -2103,6 +2154,7 @@ public sealed class NoteListItem : ObservableObject
         OnPropertyChanged(nameof(NotebookName));
         OnPropertyChanged(nameof(ShowNotebookBadge));
         OnPropertyChanged(nameof(IsUnsynced));
+        OnPropertyChanged(nameof(IsLocalOnly));
     }
 }
 
@@ -2141,8 +2193,15 @@ public sealed record NotebookListItem(
         }
     }
 
-    public bool CanExpand => Kind is NotebookKind.Group or NotebookKind.TagRoot;
-    public bool ShowNavigationIcon => !CanExpand;
+    public string NavigationKey => Kind + ":" + Id;
+    public string? ParentKey { get; init; }
+    public string? ParentNotebookId { get; init; }
+    public int Depth { get; init; }
+    public int DirectNoteCount { get; set; }
+    public bool HasChildren { get; init; }
+    public bool CanExpand => Kind is NotebookKind.Group or NotebookKind.TagRoot || HasChildren;
+    public bool ShowExpansionArrow => Kind == NotebookKind.TagRoot;
+    public bool ShowNavigationIcon => Kind != NotebookKind.TagRoot;
     public string ExpansionIconData => IsExpanded ? "M6,8 L10,12 L14,8" : "M8,6 L12,10 L8,14";
     public string ExpansionAction => $"{(IsExpanded ? "折叠" : "展开")}{Name}";
 
@@ -2159,7 +2218,7 @@ public sealed record NotebookListItem(
         }
     }
 
-    public bool ShowNoteCount => Kind == NotebookKind.User;
+    public bool ShowNoteCount => Kind is NotebookKind.User or NotebookKind.Group;
 
     // NoteCount and PropertyChanged change over time; keep identity stable so the ListBox selection stays valid.
     public bool Equals(NotebookListItem? other)
@@ -2176,13 +2235,14 @@ public sealed record NotebookListItem(
         _ => 0,
     };
 
-    public System.Windows.Thickness IndentMargin => new(Indent, 0, 0, 0);
+    public System.Windows.Thickness IndentMargin => new(Depth > 0 ? Depth * 18 : Indent, 0, 0, 0);
 
     public string IconData => Kind switch
     {
         NotebookKind.Recent => "M10,2 A8,8 0 1 0 18,10 M10,5 V10 L14,12",
         NotebookKind.All => "M4,2 H16 V18 H4 Z M7,6 H13 M7,10 H13 M7,14 H13",
         NotebookKind.Group => "M2,6 H8 L10,8 H18 V17 H2 Z",
+        NotebookKind.User when HasChildren => "M2,6 H8 L10,8 H18 V17 H2 Z",
         NotebookKind.Unfiled => "M4,3 H16 V17 H4 Z",
         NotebookKind.User => "M4,3 H14 A2,2 0 0 1 16,5 V17 H6 A2,2 0 0 1 4,15 Z M7,3 V17",
         NotebookKind.Tag => "M3,4 H11 L17,10 L11,16 H3 Z M7,8 A1,1 0 1 0 7.1,8",

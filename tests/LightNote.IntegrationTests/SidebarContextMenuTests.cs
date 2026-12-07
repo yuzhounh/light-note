@@ -43,6 +43,10 @@ public sealed class SidebarContextMenuTests
                     Id = "notebook", Name = "项目", CreatedAt = now, UpdatedAt = now,
                 }).GetAwaiter().GetResult();
                 notebooks.AssignToGroupAsync("notebook", "group").GetAwaiter().GetResult();
+                notebooks.UpsertAsync(new Notebook
+                {
+                    Id = "nested", Name = "子目录", ParentId = "notebook", CreatedAt = now, UpdatedAt = now,
+                }).GetAwaiter().GetResult();
                 var settings = new AppSettingsService(paths);
                 settings.Save(new AppSettings { ShowRecentNavigation = true, ShowTrashNavigation = true, ShowUnfiledNavigation = true });
                 using var httpClient = new HttpClient();
@@ -88,9 +92,46 @@ public sealed class SidebarContextMenuTests
                 Assert.True(newNoteButton.IsEnabled);
                 Assert.Same(vm.NewNoteCommand, newNoteButton.Command);
                 Assert.Same(window.FindName("NoteListSearchRow"), newNoteButton.Parent);
+                Assert.Equal(44, Assert.IsType<Button>(window.FindName("OriginalButton")).ActualWidth);
                 var shortcut = Assert.Single(window.InputBindings.OfType<System.Windows.Input.KeyBinding>(),
                     binding => binding.Key == System.Windows.Input.Key.N && binding.Modifiers == System.Windows.Input.ModifierKeys.Control);
                 Assert.Same(vm.NewNoteCommand, shortcut.Command);
+                var group = vm.Notebooks.Single(item => item.Kind == NotebookKind.Group);
+                var groupRow = RealizeRow(group);
+                Assert.True(group.ShowNavigationIcon);
+                Assert.False(group.ShowExpansionArrow);
+                Assert.True(group.ShowNoteCount);
+                var groupText = GetLabel(groupRow, group.DisplayName);
+                void ClickGroup(FrameworkElement source)
+                {
+                    source.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0,
+                        System.Windows.Input.MouseButton.Left) { RoutedEvent = System.Windows.Input.Mouse.PreviewMouseDownEvent });
+                    source.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0,
+                        System.Windows.Input.MouseButton.Left) { RoutedEvent = System.Windows.Input.Mouse.PreviewMouseUpEvent });
+                }
+                Assert.False(group.IsExpanded);
+                ClickGroup(groupText);
+                Assert.True(group.IsExpanded);
+                ClickGroup(groupRow);
+                Assert.False(group.IsExpanded);
+                // Groups use the folder icon and entire row; the old disclosure arrow is collapsed.
+                var arrow = FindChild<Button>(groupRow)!;
+                Assert.Equal(Visibility.Collapsed, arrow.Visibility);
+                // Moving beyond the drag threshold must not toggle on release.
+                groupText.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0,
+                    System.Windows.Input.MouseButton.Left) { RoutedEvent = System.Windows.Input.Mouse.PreviewMouseDownEvent });
+                typeof(MainWindow).GetField("_notebookDragStartPoint", BindingFlags.Instance | BindingFlags.NonPublic)!
+                    .SetValue(window, new Point(-100000, -100000));
+                groupText.RaiseEvent(new System.Windows.Input.MouseButtonEventArgs(System.Windows.Input.Mouse.PrimaryDevice, 0,
+                    System.Windows.Input.MouseButton.Left) { RoutedEvent = System.Windows.Input.Mouse.PreviewMouseUpEvent });
+                Assert.False(group.IsExpanded);
+                vm.ToggleSidebarExpansion(group);
+                var parentBook = vm.Notebooks.Single(item => item.Id == "notebook");
+                var parentRow = RealizeRow(parentBook);
+                Assert.True(parentBook.CanExpand);
+                ClickGroup(parentRow);
+                Assert.True(vm.Notebooks.Single(item => item.Id == "nested").IsVisible);
+                root.UpdateLayout();
                 var initialSelection = vm.SelectedNotebook;
 
                 void Open(FrameworkElement source, bool keyboard = false)

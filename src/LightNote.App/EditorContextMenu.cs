@@ -21,6 +21,7 @@ internal sealed class EditorContextMenu(
     private MenuContext? _context;
     private bool _contextReceived;
     private TaskCompletionSource<MenuContext?>? _contextReady;
+    private bool _linkDialogOpen;
 
     public static void Attach(WebView2 web, Window owner, AppDataPaths paths, IAppLogger logger, Action<string> openExternal)
     {
@@ -29,11 +30,23 @@ internal sealed class EditorContextMenu(
         web.CoreWebView2.ContextMenuRequested += controller.OnRequested;
     }
 
-    private void OnContextReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
+    private async void OnContextReceived(object? sender, CoreWebView2WebMessageReceivedEventArgs args)
     {
         if (!args.Source.StartsWith("https://lightnote.editor/", StringComparison.OrdinalIgnoreCase)) return;
         using var message = JsonDocument.Parse(args.WebMessageAsJson);
-        if (!message.RootElement.TryGetProperty("type", out var type) || type.GetString() != "editor.contextMenu") return;
+        if (!message.RootElement.TryGetProperty("type", out var type)) return;
+        if (type.GetString() == "editor.linkDialog")
+        {
+            var context = message.RootElement.GetProperty("payload").Deserialize<MenuContext>(JsonOptions);
+            try
+            {
+                if (context is not null && await IsCurrentAsync(context.Id))
+                    await ExecuteAsync(context, context.Link is null ? "link.add" : "link.edit");
+            }
+            catch (Exception exception) { ReportFailure(exception); }
+            return;
+        }
+        if (type.GetString() != "editor.contextMenu") return;
         _context = message.RootElement.GetProperty("payload").Deserialize<MenuContext>(JsonOptions);
         _contextReceived = true;
         _contextReady?.TrySetResult(_context);
@@ -168,7 +181,7 @@ internal sealed class EditorContextMenu(
     private async Task<bool> IsCurrentAsync(int id) =>
         await web.CoreWebView2.ExecuteScriptAsync($"window.lightNoteEditor?.contextMenu.read()?.id === {id}") == "true";
 
-    private Task<string> RunAsync(MenuContext context, string command, string? value = null) =>
+    private Task<string> RunAsync(MenuContext context, string command, object? value = null) =>
         web.CoreWebView2.ExecuteScriptAsync(
             $"window.lightNoteEditor?.contextMenu.run({context.Id}, {JsonSerializer.Serialize(command)}, {JsonSerializer.Serialize(value)})");
 
@@ -179,21 +192,29 @@ internal sealed class EditorContextMenu(
             case "link.open":
                 if (context.Link is not null) openExternal(context.Link);
                 break;
+            case "file.open":
+            case "file.save":
+                if (context.FileId is not null) await NoteFileController.ExecuteAsync(web, command, context.FileId);
+                break;
             case "link.copy":
                 if (!string.IsNullOrEmpty(context.Link)) Clipboard.SetText(context.Link);
                 break;
             case "math.copy":
                 if (!string.IsNullOrEmpty(context.Latex)) Clipboard.SetText(context.Latex);
                 break;
+            case "link.add":
             case "link.edit":
-                var prompt = new TextPromptDialog("编辑链接", "链接地址（http、https 或 mailto）：", context.Link ?? "") { Owner = owner };
-                if (prompt.ShowDialog() != true) return;
-                if (!Uri.TryCreate(prompt.Value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https" or "mailto"))
+                if (_linkDialogOpen) return;
+                _linkDialogOpen = true;
+                try
                 {
-                    MessageDialog.Show(owner, "请输入有效的网页或邮件链接地址。", "编辑链接", MessageBoxButton.OK, MessageBoxImage.Information);
-                    return;
+                    var prompt = new LinkDialog(command == "link.edit",
+                        context.Link ?? LinkDialog.NormalizeAddress(context.SelectedText) ?? "", context.SelectedText) { Owner = owner };
+                    if (prompt.ShowDialog() != true || !await IsCurrentAsync(context.Id)) return;
+                    await RunAsync(context, command, command == "link.add"
+                        ? new { href = prompt.Address, text = prompt.DisplayText } : prompt.Address);
                 }
-                await RunAsync(context, command, prompt.Value);
+                finally { _linkDialogOpen = false; }
                 break;
             case "paste.plain":
                 if (Clipboard.ContainsText()) await RunAsync(context, command, Clipboard.GetText());
@@ -246,7 +267,7 @@ internal sealed class EditorContextMenu(
     private void ReportFailure(Exception exception)
     {
         logger.Error("Editor context menu action failed.", exception);
-        MessageDialog.Show(owner, "操作未完成，请稍后重试。", "LightNote", MessageBoxButton.OK, MessageBoxImage.Warning);
+        MessageDialog.Show(owner, "操作未完成，请稍后重试。", "Light Note", MessageBoxButton.OK, MessageBoxImage.Warning);
     }
 
     private static IEnumerable<CoreWebView2ContextMenuItem> Flatten(IList<CoreWebView2ContextMenuItem> items)
@@ -267,7 +288,9 @@ internal sealed class EditorContextMenu(
         public double ViewportWidth { get; set; }
         public List<MenuEntry> Items { get; set; } = [];
         public string? Link { get; set; }
+        public string SelectedText { get; set; } = "";
         public string? ImageSrc { get; set; }
+        public string? FileId { get; set; }
         public string? Latex { get; set; }
     }
 

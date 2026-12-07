@@ -107,6 +107,17 @@ public sealed class SqliteNoteRepository(SqliteConnectionFactory connectionFacto
         return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
     }
 
+    public async Task<int> CountLocalOnlyAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = await connectionFactory.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = """
+            SELECT COUNT(*) FROM notes
+            WHERE deleted_at IS NULL AND purged_at IS NULL AND id IN (SELECT id FROM windows_only_notes);
+            """;
+        return Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
+    }
+
     public Task<IReadOnlyList<Note>> ListRecentAsync(
         int limit = 50,
         int offset = 0,
@@ -331,6 +342,7 @@ public sealed class SqliteNoteRepository(SqliteConnectionFactory connectionFacto
             command.CommandText = """
                 DELETE FROM note_tags WHERE note_id = $id;
                 DELETE FROM note_versions WHERE note_id = $id;
+                DELETE FROM preserved_documents WHERE note_id = $id;
                 UPDATE notes
                 SET notebook_id = NULL,
                     title = '已永久删除的笔记',
@@ -373,12 +385,14 @@ public sealed class SqliteNoteRepository(SqliteConnectionFactory connectionFacto
 
     private const string Columns = """
         id, notebook_id, title, body_json, body_html, body_text, is_pinned,
-        created_at, updated_at, deleted_at, version, sync_state
+        created_at, updated_at, deleted_at, version, sync_state,
+        notes.id IN (SELECT id FROM windows_only_notes)
         """;
 
     private const string PrefixedColumns = """
         n.id, n.notebook_id, n.title, n.body_json, n.body_html, n.body_text, n.is_pinned,
-        n.created_at, n.updated_at, n.deleted_at, n.version, n.sync_state
+        n.created_at, n.updated_at, n.deleted_at, n.version, n.sync_state,
+        n.id IN (SELECT id FROM windows_only_notes)
         """;
 
     private async Task<IReadOnlyList<Note>> ListWithFilterAsync(
@@ -516,7 +530,7 @@ public sealed class SqliteNoteRepository(SqliteConnectionFactory connectionFacto
         while (await reader.ReadAsync(cancellationToken))
         {
             var note = ReadNote(reader);
-            var candidate = reader.IsDBNull(12) ? note.BodyText : reader.GetString(12);
+            var candidate = reader.IsDBNull(13) ? note.BodyText : reader.GetString(13);
             hits.Add(new NoteSearchHit
             {
                 Note = note,
@@ -607,6 +621,7 @@ public sealed class SqliteNoteRepository(SqliteConnectionFactory connectionFacto
             DeletedAt = reader.IsDBNull(9) ? null : ParseUtc(reader.GetString(9)),
             Version = reader.GetInt64(10),
             SyncState = Enum.Parse<SyncState>(reader.GetString(11), ignoreCase: true),
+            IsLocalOnly = reader.GetInt64(12) != 0,
         };
     }
 

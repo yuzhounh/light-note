@@ -23,7 +23,7 @@ public sealed class NoteExportService(AppDataPaths paths) : INoteExportService
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         var content = format switch
         {
-            NoteExportFormat.Html => BuildHtml(note),
+            NoteExportFormat.Html => BuildHtml(note, fullPath, cancellationToken),
             NoteExportFormat.PlainText => $"{note.Title}{Environment.NewLine}{Environment.NewLine}{note.BodyText}",
             NoteExportFormat.Markdown => BuildMarkdown(note, fullPath, cancellationToken),
             _ => throw new ArgumentOutOfRangeException(nameof(format)),
@@ -31,10 +31,19 @@ public sealed class NoteExportService(AppDataPaths paths) : INoteExportService
         await File.WriteAllTextAsync(fullPath, content, new UTF8Encoding(false), cancellationToken);
     }
 
-    private string BuildHtml(Note note)
+    private string BuildHtml(Note note, string destinationPath, CancellationToken cancellationToken)
     {
+        var fileUrls = new HashSet<string>();
+        try
+        {
+            using var json = JsonDocument.Parse(note.BodyJson);
+            CollectFileUrls(json.RootElement, fileUrls);
+        }
+        catch (JsonException) { }
+        var fileMappings = CopyAssets(fileUrls, destinationPath, cancellationToken);
         var body = AttachmentUrlPattern.Replace(note.BodyHtml, match =>
         {
+            if (fileMappings.TryGetValue(match.Value, out var mapped)) return mapped;
             var relativePath = Uri.UnescapeDataString(match.Groups["path"].Value).Replace('/', Path.DirectorySeparatorChar);
             var attachmentPath = ResolveAttachmentPath(relativePath);
             if (!File.Exists(attachmentPath))
@@ -125,6 +134,31 @@ public sealed class NoteExportService(AppDataPaths paths) : INoteExportService
         return mappings;
     }
 
+    private static void CollectFileUrls(JsonElement node, ICollection<string> urls)
+    {
+        if (node.ValueKind != JsonValueKind.Object) return;
+        if (node.TryGetProperty("type", out var type) && type.GetString() == "fileAttachment" &&
+            node.TryGetProperty("attrs", out var attrs) && attrs.TryGetProperty("src", out var src) && src.GetString() is { } url) urls.Add(url);
+        if (node.TryGetProperty("content", out var children) && children.ValueKind == JsonValueKind.Array)
+            foreach (var child in children.EnumerateArray()) CollectFileUrls(child, urls);
+    }
+
+    private Dictionary<string, string> CopyAssets(IEnumerable<string> urls, string destination, CancellationToken cancellationToken)
+    {
+        var result = new Dictionary<string, string>();
+        var name = Path.GetFileNameWithoutExtension(destination) + "_files";
+        foreach (var url in urls)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!TryResolveAttachmentUrl(url, out var path) || !File.Exists(path)) throw new FileNotFoundException("导出附件缺失。", path);
+            var directory = Path.Combine(Path.GetDirectoryName(destination)!, name);
+            Directory.CreateDirectory(directory);
+            File.Copy(path, Path.Combine(directory, Path.GetFileName(path)), true);
+            result[url] = name + "/" + Path.GetFileName(path);
+        }
+        return result;
+    }
+
     private static void CollectImageUrls(JsonElement node, ICollection<string> urls)
     {
         if (node.ValueKind != JsonValueKind.Object)
@@ -132,7 +166,7 @@ public sealed class NoteExportService(AppDataPaths paths) : INoteExportService
             return;
         }
 
-        if (node.TryGetProperty("type", out var type) && type.GetString() == "image" &&
+        if (node.TryGetProperty("type", out var type) && type.GetString() is "image" or "fileAttachment" &&
             node.TryGetProperty("attrs", out var attrs) && attrs.TryGetProperty("src", out var src) &&
             !string.IsNullOrWhiteSpace(src.GetString()))
         {
@@ -211,6 +245,10 @@ public sealed class NoteExportService(AppDataPaths paths) : INoteExportService
                 builder.AppendLine(string.Concat(children.Select(GetText)));
                 builder.AppendLine("```").AppendLine();
                 break;
+            case "fileAttachment":
+                RenderInline([node], builder, imageMappings);
+                builder.AppendLine().AppendLine();
+                break;
             case "blockMath":
                 var blockLatex = node.TryGetProperty("attrs", out var blockAttrs) &&
                     blockAttrs.TryGetProperty("latex", out var blockLatexEl)
@@ -259,6 +297,14 @@ public sealed class NoteExportService(AppDataPaths paths) : INoteExportService
             if (type == "hardBreak")
             {
                 builder.Append("  ").AppendLine();
+                continue;
+            }
+            if (type == "fileAttachment" && child.TryGetProperty("attrs", out var fileAttrs))
+            {
+                var src = fileAttrs.TryGetProperty("src", out var address) ? address.GetString() ?? "" : "";
+                var name = fileAttrs.TryGetProperty("name", out var label) ? label.GetString() ?? "附件" : "附件";
+                builder.Append('[').Append(name.Replace("]", "\\]", StringComparison.Ordinal)).Append("](<")
+                    .Append(imageMappings.GetValueOrDefault(src, src)).Append(">)");
                 continue;
             }
             if (type == "image" && child.TryGetProperty("attrs", out var attrs))

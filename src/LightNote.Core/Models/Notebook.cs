@@ -9,6 +9,7 @@ public sealed record Notebook
     public int SortOrder { get; init; }
 
     public int NoteCount { get; init; }
+    public string? ParentId { get; init; }
 
     public required DateTimeOffset CreatedAt { get; init; }
 

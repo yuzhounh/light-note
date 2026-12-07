@@ -1,3 +1,5 @@
+using System.IO.Compression;
+using System.Text.Json.Nodes;
 using LightNote.App;
 using LightNote.Core.Abstractions;
 using LightNote.Core.Models;
@@ -129,6 +131,40 @@ public sealed class ReliabilityAndExportTests : IDisposable
         Assert.True(File.Exists(Path.Combine(
             restoredPaths.AttachmentsDirectory,
             imported.RelativePath.Replace('/', Path.DirectorySeparatorChar))));
+    }
+
+    [Fact]
+    public async Task IncompleteAttachmentIsRejectedAtBackupCreationAndRestore()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var note = CreateNote("Backup note with missing image", "has image");
+        await notes.UpsertAsync(note);
+        var imported = await new AttachmentService(paths, factory).ImportAsync(
+            note.Id, "pixel.png", "image/png", OnePixelPng);
+        var backup = new BackupService(paths, factory);
+        var archive = await backup.CreateAsync();
+        File.Delete(Path.Combine(paths.AttachmentsDirectory, imported.RelativePath.Replace('/', Path.DirectorySeparatorChar)));
+        var createError = await Assert.ThrowsAsync<InvalidDataException>(() => backup.CreateAsync());
+        Assert.Contains(imported.RelativePath, createError.Message);
+
+        // Reproduce an older, self-consistent manifest that never listed the missing file.
+        using (var zip = ZipFile.Open(archive, ZipArchiveMode.Update))
+        {
+            var attachment = "attachments/" + imported.RelativePath;
+            zip.GetEntry(attachment)!.Delete();
+            var originalManifest = zip.GetEntry("manifest.json")!;
+            JsonNode manifest;
+            using (var stream = originalManifest.Open()) manifest = JsonNode.Parse(stream)!;
+            originalManifest.Delete();
+            var files = manifest["files"]!.AsArray();
+            var listed = Assert.Single(files, entry => entry!["path"]!.GetValue<string>() == attachment);
+            files.Remove(listed);
+            using var output = new StreamWriter(zip.CreateEntry("manifest.json").Open());
+            await output.WriteAsync(manifest.ToJsonString());
+        }
+        var restoreError = await Assert.ThrowsAsync<InvalidDataException>(() => backup.RestoreAsync(archive, _restoreDirectory));
+        Assert.Contains(imported.RelativePath, restoreError.Message);
+        Assert.False(Directory.Exists(_restoreDirectory));
     }
 
     [Fact]

@@ -228,6 +228,49 @@ public sealed class SearchAndOrganizationTests : IDisposable
         Assert.Equal(125, viewModel.Notes.Select(item => item.Model.Id).Distinct().Count());
     }
 
+    [Theory]
+    [InlineData(100)]
+    [InlineData(500)]
+    public async Task SyncRefreshKeepsSelectionWhenNewNotesPushItPastTheLoadedWindow(int loadedCount)
+    {
+        var (_, notes, notebooks, tags) = await CreateServicesAsync();
+        var start = DateTimeOffset.UtcNow.AddDays(-1);
+        var totalCount = loadedCount + 75;
+        for (var index = 0; index < totalCount; index++)
+        {
+            await notes.UpsertAsync(CreateNote($"Paged note {index}", $"body {index}", start.AddSeconds(index)));
+        }
+
+        var viewModel = new MainViewModel(notes, notebooks, new NullLogger(), tagRepository: tags);
+        await viewModel.InitializeAsync();
+        for (var count = 50; count < loadedCount; count += 50)
+        {
+            await viewModel.LoadMoreCommand.ExecuteAsync(null);
+        }
+        Assert.Equal(loadedCount, viewModel.Notes.Count);
+        var selected = viewModel.Notes[^1];
+        viewModel.SelectedNote = selected;
+
+        var incoming = CreateNote("Synced note", "Synced body", start.AddHours(1));
+        await notes.UpsertAsync(incoming);
+        await viewModel.RefreshAfterSyncAsync();
+
+        Assert.Equal(incoming.Id, viewModel.Notes[0].Model.Id);
+        Assert.Same(selected, viewModel.SelectedNote);
+        Assert.Same(selected, viewModel.Notes[loadedCount]);
+        Assert.True(viewModel.HasMoreNotes);
+
+        await notes.UpsertAsync(selected.Model with { DeletedAt = DateTimeOffset.UtcNow });
+        await viewModel.RefreshAfterSyncAsync();
+        Assert.DoesNotContain(viewModel.Notes, item => item.Model.Id == selected.Model.Id);
+        Assert.Same(viewModel.Notes[0], viewModel.SelectedNote);
+
+        await viewModel.LoadMoreCommand.ExecuteAsync(null);
+        Assert.Equal(totalCount, viewModel.Notes.Count);
+        Assert.Equal(totalCount, viewModel.Notes.Select(item => item.Model.Id).Distinct().Count());
+        Assert.False(viewModel.HasMoreNotes);
+    }
+
     public void Dispose()
     {
         Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools();

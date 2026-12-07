@@ -8,6 +8,8 @@
 
 <p align="center"><strong>本地优先的 Windows 笔记，支持全文检索、数学公式与可选云同步。</strong></p>
 
+桌面快捷方式由 [生成脚本](scripts/create-desktop-shortcut.ps1) 维护：运行 `powershell.exe -NoProfile -File .\scripts\create-desktop-shortcut.ps1` 可创建快捷方式或仅更新已有备注；使用简洁中文和 Unicode 写入，保留脚本 UTF-8 BOM 编码。
+
 <p align="center">
   <a href="https://light-note.web.app/"><img src="https://img.shields.io/badge/Website-Firebase-ffca28?style=flat&amp;logo=firebase&amp;logoColor=white" alt="Website: Firebase"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b?style=flat" alt="License: MIT"></a>
@@ -19,7 +21,7 @@
   <a href="https://light-note.web.app/">在线体验</a> · <a href="https://github.com/yuzhounh/light-note/releases/latest">发布版本</a> · <a href="#开发">快速开始</a> · <a href="LICENSE">开源协议</a>
 </p>
 
-LightNote 是一个轻量、本地优先的跨端笔记工具，支持 SQLite FTS5 全文搜索、多级分组、KaTeX 数学公式、多版本历史记录、Windows 系统托盘与可选云同步。当前网页、Android 和 Windows 日常版本均为 **2.3.3**；Android 构建号为 **46**，统一交付路径为 `artifacts/android/2.3.3/LightNote-2.3.3-code46.apk`。Windows 日常程序已于 2026-10-27 更新为 **2.3.3+d965fde 及本地折叠/标签修订**，支持笔记本组和标签区折叠并记住状态，标签结果显示所属笔记本；沿用 `artifacts/development/current/win-x64` 入口及 Debug 渠道。实际安装、数据保留和部署结果见[发布状态](docs/release_status.md)。公开安装包仍见 [v2.2.24](https://github.com/yuzhounh/light-note/releases/tag/v2.2.24)，本轮不创建公开 Release。
+LightNote 是一个轻量、本地优先的跨端笔记工具，支持 SQLite FTS5 全文搜索、多级分组、KaTeX 数学公式、多版本历史记录、Windows 系统托盘与可选云同步。当前 Windows、网页和 Android 源码为 **2.3.5**，Android 版本码为 **55**。Windows 日常程序于 2026-11-15 更新为 **2.3.3 本地构建（4f6260c 加本地修改）**，包含链接、嵌套目录、原文保留和通用附件支持；沿用 `artifacts/development/current/win-x64` 入口及完整自包含 Debug 渠道，原桌面启动和数据保留验收通过，未执行真实笔记导入。实际安装、数据保留和部署结果见[发布状态](docs/release_status.md)。公开安装包仍见 [v2.2.24](https://github.com/yuzhounh/light-note/releases/tag/v2.2.24)。
 
 ## 在线访问
 
@@ -87,6 +89,8 @@ LightNote 是一个轻量、本地优先的跨端笔记工具，支持 SQLite FT
 
 ### 导入与迁移
 
+Windows 支持嵌套目录、原文保留和阅读、通用附件。下方的快速导入器会简化内容。
+
 - 多选导入 ENEX、Google Keep JSON、CSV、Markdown、纯文本和 HTML 文件，单个坏文件不会中断整批导入。
 - 递归导入文件夹，自动建立同名笔记本，并在标题中保留子目录路径。
 - 印象笔记和有道云笔记可通过 ENEX 迁移，一份 ENEX 中的多篇笔记会分别创建。
@@ -138,10 +142,13 @@ dotnet restore LightNote.slnx
 dotnet build LightNote.slnx
 dotnet test LightNote.slnx
 .\scripts\build-dev.ps1
+.\scripts\install-daily-update.ps1
 .\scripts\run-dev.ps1
 ```
 
 当前开发版的唯一入口为 `artifacts\development\current\win-x64\LightNote.exe`；不要直接运行历史发布目录中的程序。
+
+`build-dev.ps1` 默认只生成 `artifacts/development/staged/win-x64` 完整自包含包并检查，不安装或结束运行中的程序。真正退出 LightNote 后再运行 `install-daily-update.ps1`；已有合格发布包可用 `-SourceDirectory` 指定。不得把普通 `dotnet build` 输出复制到日用目录；安装脚本会拒绝依赖外部 .NET 的包。安装完成还需从原桌面快捷方式确认主窗口和编辑器正常启动。构建、安装与启动分别按当次授权执行，详见 [项目规则](AGENTS.md)。
 
 生成 x64 自包含发布和 Inno Setup 安装包：
 

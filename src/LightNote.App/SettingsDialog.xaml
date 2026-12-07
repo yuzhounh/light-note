@@ -229,7 +229,7 @@
                         <Border Grid.Row="2" BorderBrush="{DynamicResource BorderBrush}"
                                 BorderThickness="0,1,0,0" Padding="16,14"
                                 Background="{DynamicResource SecondaryPanelBrush}">
-                            <TextBlock x:Name="AppVersionText" Text="LightNote v1.8" FontSize="12"
+                            <TextBlock x:Name="AppVersionText" Text="Light Note v1.8" FontSize="12"
                                        Foreground="{DynamicResource MutedTextBrush}" VerticalAlignment="Center" />
                         </Border>
                     </Grid>

@@ -16,6 +16,8 @@ public sealed record Note
 
     public bool IsPinned { get; init; }
 
+    public bool IsLocalOnly { get; init; }
+
     public required DateTimeOffset CreatedAt { get; init; }
 
     public required DateTimeOffset UpdatedAt { get; init; }

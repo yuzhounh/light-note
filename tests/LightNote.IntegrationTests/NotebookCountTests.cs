@@ -35,22 +35,30 @@ public sealed class NotebookCountTests : IDisposable
         vm.ConfigureNavigation(showRecent: false, showTrash: true);
         await vm.InitializeAsync();
         NotebookListItem Item(string id) => vm.Notebooks.Single(item => item.Kind == NotebookKind.User && item.Id == id);
+        NotebookListItem Group() => vm.Notebooks.Single(item => item.Kind == NotebookKind.Group && item.Id == "group");
         Assert.Equal(61, Item("a").NoteCount);
         Assert.Equal(0, Item("b").NoteCount);
         Assert.Equal("group", Item("a").GroupId);
-        Assert.All(vm.Notebooks.Where(item => item.Kind != NotebookKind.User), item => Assert.False(item.ShowNoteCount));
+        Assert.Equal(61, Group().NoteCount);
+        Assert.True(Group().ShowNoteCount);
+        Assert.All(vm.Notebooks.Where(item => item.Kind is not (NotebookKind.User or NotebookKind.Group)), item => Assert.False(item.ShowNoteCount));
+        vm.ToggleSidebarExpansion(Group());
+        Assert.Equal(61, Group().NoteCount);
 
         await vm.CreateNoteInNotebookAsync("a");
         var createdId = vm.SelectedNote!.Model.Id;
         Assert.Equal(62, Item("a").NoteCount);
+        Assert.Equal(62, Group().NoteCount);
         var changes = new List<string?>();
         Item("b").PropertyChanged += (_, args) => changes.Add(args.PropertyName);
         await vm.MoveNoteAsync(createdId, "b");
         Assert.Equal(61, Item("a").NoteCount);
         Assert.Equal(1, Item("b").NoteCount);
+        Assert.Equal(61, Group().NoteCount);
         Assert.Contains(nameof(NotebookListItem.NoteCount), changes);
         await vm.DeleteNotesAsync([createdId]);
         Assert.Equal(0, Item("b").NoteCount);
+        Assert.Equal(61, Group().NoteCount);
         vm.SelectedNotebook = vm.Notebooks.Single(item => item.Kind == NotebookKind.Trash);
         await vm.RestoreNotesAsync([createdId]);
         Assert.Equal(1, Item("b").NoteCount);
@@ -66,6 +74,12 @@ public sealed class NotebookCountTests : IDisposable
         await vm.RefreshAfterSyncAsync();
         Assert.Equal(62, Item("a").NoteCount);
         Assert.Equal(0, Item("b").NoteCount);
+        Assert.Equal(62, Group().NoteCount);
+        await vm.AssignNotebookToGroupAsync("a", null);
+        Assert.Equal(0, Group().NoteCount);
+        await vm.AssignNotebookToGroupAsync("b", "group");
+        await vm.CreateNoteInNotebookAsync("b");
+        Assert.Equal(1, Group().NoteCount);
         await vm.FlushAllAsync();
     }
 

@@ -25,7 +25,7 @@ export function applyNoteContent(editor, html, { sameNote, hasUnsentChanges }) {
 
   // Saved notes are documents, not external clipboard content. Clipboard cleanup would
   // remove blank list items/repeated line breaks and reinterpret literal formula text.
-  const doc = createDocument(html || '<p></p>', editor.schema)
+  const doc = createDocument(html || '<p></p>', editor.schema, { preserveWhitespace: 'full' })
   if (!sameNote) {
     resetDocument(editor, doc)
     return 'loaded'

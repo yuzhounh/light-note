@@ -48,7 +48,7 @@ public partial class NoteWindow : Window
         _attachmentService = attachmentService;
         _themeService = themeService;
         _settingsService = settingsService ?? new AppSettingsService(paths);
-        Title = $"{note.Title} - LightNote";
+        Title = $"{note.Title} - Light Note";
         TitleBox.Text = note.Title;
         TagsText.Text = viewModel.SelectedTagsDisplay;
         TagsText.Visibility = string.IsNullOrWhiteSpace(TagsText.Text)
@@ -73,7 +73,7 @@ public partial class NoteWindow : Window
         catch (Exception exception)
         {
             _logger.Error($"Failed to initialize note window for {_note.Id}.", exception);
-            MessageDialog.Show(this, "独立笔记窗口的编辑器启动失败，请查看日志。", "LightNote",
+            MessageDialog.Show(this, "独立笔记窗口的编辑器启动失败，请查看日志。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -99,6 +99,7 @@ public partial class NoteWindow : Window
         EditorWebView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
         EditorWebView.CoreWebView2.NavigationStarting += OnNavigationStarting;
         EditorContextMenu.Attach(EditorWebView, this, _paths, _logger, OpenUriInExternalBrowser);
+        NoteFileController.Attach(EditorWebView, this, _paths, _attachmentService, _logger, () => _note.Id, () => _note.DeletedAt is null);
         EditorWebView.CoreWebView2.NavigationCompleted += (_, args) =>
         {
             if (args.IsSuccess)
@@ -260,7 +261,7 @@ public partial class NoteWindow : Window
         }
 
         _viewModel.ApplyNoteTitleChange(_note.Id, TitleBox.Text);
-        Title = $"{(string.IsNullOrWhiteSpace(TitleBox.Text) ? "无标题笔记" : TitleBox.Text.Trim())} - LightNote";
+        Title = $"{(string.IsNullOrWhiteSpace(TitleBox.Text) ? "无标题笔记" : TitleBox.Text.Trim())} - Light Note";
     }
 
     private void OnTitlePreviewKeyDown(object sender, KeyEventArgs e)
@@ -506,7 +507,7 @@ public partial class NoteWindow : Window
         catch (Exception exception)
         {
             _logger.Error($"Failed to save note window {_note.Id} before close.", exception);
-            MessageDialog.Show(this, "关闭前保存失败，窗口将保持打开。", "LightNote",
+            MessageDialog.Show(this, "关闭前保存失败，窗口将保持打开。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally

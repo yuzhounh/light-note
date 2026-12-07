@@ -111,6 +111,11 @@
                                     </Canvas>
                                 </Viewbox>
                             </Button>
+                            <Button Tag="attachFile" Width="44" FontSize="12" Style="{StaticResource ToolbarButtonStyle}" Click="OnEditorCommandClick"
+                                    Content="附件" ToolTip="添加文件附件" />
+                            <Button x:Name="OriginalButton" Tag="viewOriginal" IsEnabled="False" Width="44" FontSize="12"
+                                    Style="{StaticResource ToolbarButtonStyle}" Click="OnEditorCommandClick"
+                                    Content="原文" ToolTip="查看保留的原文" />
                             <Button x:Name="TimestampButton" Tag="insertTimestamp"
                             Style="{StaticResource ToolbarButtonStyle}" Click="OnEditorCommandClick" ToolTip="插入当前时间">
                         <Viewbox Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center">

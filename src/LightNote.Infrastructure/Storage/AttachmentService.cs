@@ -6,7 +6,7 @@ using LightNote.Core.Models;
 
 namespace LightNote.Infrastructure.Storage;
 
-public sealed class AttachmentService(
+public sealed partial class AttachmentService(
     AppDataPaths paths,
     SqliteConnectionFactory connectionFactory,
     LightNote.Infrastructure.Settings.AppSettingsService? settingsService = null) : IAttachmentService
@@ -14,7 +14,7 @@ public sealed class AttachmentService(
     private const int MaxImageBytes = 20 * 1024 * 1024;
     private static readonly TimeSpan GarbageCollectionDelay = TimeSpan.FromHours(24);
     private static readonly Regex ImageSourcePattern = new(
-        "src\\s*=\\s*[\\\"'](?<url>https://lightnote\\.attachments/[^\\\"']+)[\\\"']",
+        "(?<url>https://lightnote\\.attachments/[^\\\"'<>\\s)]+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private readonly SemaphoreSlim _fileGate = new(1, 1);
     private readonly SemaphoreSlim _importGate = new(1, 1);
@@ -192,6 +192,7 @@ public sealed class AttachmentService(
         command.Transaction = transaction;
         command.Parameters.AddWithValue("$noteId", noteId);
         command.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToString("O"));
+        await CloneReferencesAsync(connection, transaction, noteId, referencedPaths, command.Parameters["$now"].Value!.ToString()!, cancellationToken);
 
         if (referencedPaths.Count == 0)
         {
@@ -202,7 +203,7 @@ public sealed class AttachmentService(
                     purged_at = CASE WHEN deleted_at IS NULL THEN NULL ELSE purged_at END,
                     sync_revision = CASE WHEN deleted_at IS NULL THEN sync_revision + 1 ELSE sync_revision END,
                     sync_state = CASE WHEN deleted_at IS NULL THEN 'dirty' ELSE sync_state END
-                WHERE note_id = $noteId;
+                WHERE note_id = $noteId AND retained = 0;
                 """;
         }
         else
@@ -241,7 +242,7 @@ public sealed class AttachmentService(
                           OR (relative_path NOT IN ({string.Join(", ", parameterNames)}) AND deleted_at IS NULL)
                         THEN 'dirty' ELSE sync_state
                     END
-                WHERE note_id = $noteId;
+                WHERE note_id = $noteId AND retained = 0;
                 """;
         }
 
@@ -254,6 +255,7 @@ public sealed class AttachmentService(
                 attempt_count, next_attempt_at, last_error)
             SELECT lower(hex(randomblob(16))), 'attachment', id, 'upsert', sync_revision, 0, NULL, NULL
             FROM attachments WHERE note_id = $noteId AND updated_at = $now
+                AND note_id NOT IN (SELECT id FROM windows_only_notes)
             ON CONFLICT(entity_type, entity_id) DO UPDATE SET
                 operation = 'upsert', local_version = excluded.local_version, attempt_count = 0,
                 next_attempt_at = NULL, last_error = NULL;
@@ -295,6 +297,7 @@ public sealed class AttachmentService(
                     attempt_count, next_attempt_at, last_error)
                 SELECT lower(hex(randomblob(16))), 'attachment', id, 'upsert', sync_revision, 0, NULL, NULL
                 FROM attachments WHERE note_id = $noteId AND updated_at = $now
+                AND note_id NOT IN (SELECT id FROM windows_only_notes)
                 ON CONFLICT(entity_type, entity_id) DO UPDATE SET
                     operation = 'upsert', local_version = excluded.local_version,
                     attempt_count = 0, next_attempt_at = NULL, last_error = NULL;
@@ -318,10 +321,11 @@ public sealed class AttachmentService(
                     SELECT id, relative_path
                     FROM attachments
                     WHERE deleted_at IS NOT NULL
+                      AND (retained = 0 OR note_id IN (SELECT id FROM notes WHERE purged_at IS NOT NULL))
                       AND deleted_at <= $cutoff
                       AND purged_at IS NULL
                       AND NOT EXISTS (
-                          SELECT 1 FROM sync_outbox
+                          SELECT 1 FROM sync_eligible_outbox
                           WHERE entity_type = 'attachment'
                             AND entity_id = attachments.id
                       );
@@ -356,7 +360,7 @@ public sealed class AttachmentService(
         }
     }
 
-    private static HashSet<string> ExtractReferencedPaths(string bodyHtml)
+    internal static HashSet<string> ExtractReferencedPaths(string bodyHtml)
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (Match match in ImageSourcePattern.Matches(bodyHtml))

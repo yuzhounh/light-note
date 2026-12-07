@@ -16,6 +16,87 @@ public sealed class FirebaseSyncTests : IDisposable
         Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public async Task FailedAttachmentDownloadRemainsPendingAndRetriesWithoutANewServerRevision()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var note = CreateNote("Remote image", "Remote body");
+        await notes.UpsertAsync(note);
+        var handler = new RecordingFirebaseHandler { RemoteAttachmentResponse = BuildAttachmentChange(note.Id) };
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await service.SignInAsync("test@example.com", "password123");
+
+        var first = await service.SyncAttachmentsAsync();
+        var file = Path.Combine(paths.AttachmentsDirectory, "audit-image.png");
+        Assert.Equal(0, first.Downloaded);
+        Assert.Equal(1, first.PendingAttachments);
+        Assert.False(File.Exists(file));
+
+        // An incremental query may omit the failed revision once the cursor advances.
+        handler.RemoteAttachmentResponse = null;
+        handler.AttachmentAvailable = true;
+        var retried = await service.SyncAttachmentsAsync();
+        Assert.Equal(1, retried.Downloaded);
+        Assert.Equal(0, retried.PendingAttachments);
+        Assert.Equal(2, handler.AttachmentDownloads);
+        Assert.Equal(OnePixelPng, await File.ReadAllBytesAsync(file));
+    }
+
+    [Fact]
+    public async Task AttachmentWithAnOldCleanReceiptIsRepairedWhenItsLocalFileIsMissing()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var note = CreateNote("Remote image", "Remote body");
+        await notes.UpsertAsync(note);
+        var handler = new RecordingFirebaseHandler
+        {
+            RemoteAttachmentResponse = BuildAttachmentChange(note.Id), AttachmentAvailable = true,
+        };
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await service.SignInAsync("test@example.com", "password123");
+        await service.SyncAttachmentsAsync();
+        var file = Path.Combine(paths.AttachmentsDirectory, "audit-image.png");
+        File.Delete(file);
+        handler.RemoteAttachmentResponse = null;
+
+        var repaired = await service.SyncAttachmentsAsync();
+        Assert.Equal(1, repaired.Downloaded);
+        Assert.Equal(0, repaired.PendingAttachments);
+        Assert.Equal(OnePixelPng, await File.ReadAllBytesAsync(file));
+    }
+
+    [Fact]
+    public async Task OfflineNotebookRenameIsMergedWithNewRemoteOrderingAndUploaded()
+    {
+        var (paths, factory, _) = await CreateServicesAsync();
+        const string latest = "2026-12-06T12:00:00.000002Z";
+        static string Folder(string order, string revision) =>
+            BuildDocumentChange("notebooks", "fixture-book", revision, new()
+            {
+                ["name"] = new { stringValue = "Original name" },
+                ["sortOrder"] = new { integerValue = order },
+            });
+        var handler = new RecordingFirebaseHandler { RemoteNotebookResponse = Folder("0", "2026-12-06T12:00:00.000001Z") };
+        var repository = new SqliteNotebookRepository(factory);
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await service.SignInAsync("test@example.com", "password123");
+        await service.SyncTextAsync();
+        var current = Assert.Single(await repository.ListAsync());
+        await repository.UpsertAsync(current with { Name = "Offline rename", UpdatedAt = DateTimeOffset.UtcNow });
+        handler.RemoteNotebookResponse = Folder("4", latest);
+
+        Assert.Equal(1, (await service.SyncTextAsync()).Uploaded);
+        var merged = Assert.Single(await repository.ListAsync());
+        Assert.Equal("Offline rename", merged.Name);
+        Assert.Equal(4, merged.SortOrder);
+        using var commit = JsonDocument.Parse(Assert.Single(handler.CommittedBodies));
+        var write = commit.RootElement.GetProperty("writes")[0];
+        Assert.Equal(latest, write.GetProperty("currentDocument").GetProperty("updateTime").GetString());
+        var fields = write.GetProperty("update").GetProperty("fields");
+        Assert.Equal("Offline rename", fields.GetProperty("name").GetProperty("stringValue").GetString());
+        Assert.Equal("4", fields.GetProperty("sortOrder").GetProperty("integerValue").GetString());
+    }
+
+    [Fact]
     public async Task SignInAndSyncUploadOutboxIdempotently()
     {
         var (paths, factory, notes) = await CreateServicesAsync();
@@ -151,6 +232,202 @@ public sealed class FirebaseSyncTests : IDisposable
         Assert.Equal("Local newer title", stored?.Title);
         Assert.Equal("local newer body", stored?.BodyText);
         Assert.Equal(SyncState.Clean, stored?.SyncState);
+    }
+
+    [Fact]
+    public async Task NewerServerRevisionAppliesDeletionWithAnOlderClientClockAndRejectsStaleSnapshots()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var id = Guid.NewGuid().ToString();
+        var fastClock = DateTimeOffset.UtcNow.AddDays(3);
+        var slowClock = fastClock.AddDays(-6);
+        var previous = BuildRemoteNote(id, fastClock, serverRevision: "2026-12-06T05:01:00.000001Z");
+        var handler = new RecordingFirebaseHandler { RemoteNoteResponse = previous };
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await service.SignInAsync("test@example.com", "password123");
+        await service.SyncTextAsync();
+
+        handler.RemoteNoteResponse = BuildRemoteNote(id, slowClock, deleted: true, serverRevision: "2026-12-06T05:01:00.000002Z");
+        Assert.Equal(1, (await service.SyncTextAsync()).Downloaded);
+        Assert.Equal(slowClock, (await notes.GetAsync(id))?.DeletedAt);
+
+        handler.RemoteNoteResponse = previous;
+        Assert.Equal(0, (await service.SyncTextAsync()).Downloaded);
+        Assert.Equal(slowClock, (await notes.GetAsync(id))?.DeletedAt);
+        Assert.Empty(handler.CommittedBodies);
+    }
+
+    [Fact]
+    public async Task ConcurrentRemoteEditRejectsWindowsWriteAndPreservesTheLocalEdit()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var id = Guid.NewGuid().ToString();
+        var clientTime = DateTimeOffset.UtcNow;
+        const string baseRevision = "2026-12-06T05:01:00.000001Z";
+        var handler = new RecordingFirebaseHandler
+        {
+            RemoteNoteResponse = BuildRemoteNote(id, clientTime, serverRevision: baseRevision),
+        };
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await service.SignInAsync("test@example.com", "password123");
+        await service.SyncTextAsync();
+        var downloaded = (await notes.GetAsync(id))!;
+        await notes.UpsertAsync(downloaded with
+        {
+            Title = "Local pending edit",
+            BodyText = "Local pending body",
+            UpdatedAt = clientTime.AddHours(3),
+        });
+        await notes.UpsertAsync(CreateNote("Independent queued note", "Still uploads"));
+        handler.PointNoteResponse = BuildRemoteNote(id, clientTime.AddHours(-3), title: "Concurrent cloud edit",
+            serverRevision: "2026-12-06T05:01:00.000002Z");
+
+        var synced = await service.SyncTextAsync();
+
+        Assert.Equal(1, synced.Uploaded);
+        Assert.Equal(1, synced.Downloaded);
+        Assert.Equal(1, synced.Conflicts);
+        Assert.Equal(2, handler.RejectedPreconditions);
+        Assert.Equal(1, handler.PointReads);
+        Assert.Equal("Concurrent cloud edit", (await notes.GetAsync(id))?.Title);
+        Assert.Contains(await new SqliteNoteHistoryRepository(factory).ListAsync(id),
+            version => version.IsConflict && version.Title == "Local pending edit" && version.BodyText == "Local pending body");
+        Assert.Single(handler.CommittedBodies);
+        Assert.DoesNotContain($"/notes/{id}", handler.CommittedBodies[0]);
+        foreach (var rejected in handler.PreconditionBodies)
+        {
+            using var body = JsonDocument.Parse(rejected);
+            var write = body.RootElement.GetProperty("writes").EnumerateArray().Single(entry =>
+                entry.GetProperty("update").GetProperty("name").GetString()!.EndsWith($"/notes/{id}", StringComparison.Ordinal));
+            Assert.Equal(baseRevision, write.GetProperty("currentDocument").GetProperty("updateTime").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task SwitchingAccountsCannotClaimAnotherAccountsWindowsNotesOrOutbox()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var note = CreateNote("Account A private note", "Account A pending body");
+        await notes.UpsertAsync(note);
+        var handler = new RecordingFirebaseHandler();
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await service.SignInAsync("a@example.com", "password");
+        await service.SignOutAsync();
+
+        handler.PasswordUserId = "user-b";
+        var reopened = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        var rejected = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+            () => reopened.SignInAsync("b@example.com", "password"));
+        Assert.Contains("已绑定其他账号", rejected.Message);
+        Assert.Null(reopened.CurrentAccount);
+        Assert.False(File.Exists(paths.FirebaseSessionPath));
+        Assert.Empty(handler.CommittedBodies);
+        Assert.Equal("Account A pending body", (await notes.GetAsync(note.Id))?.BodyText);
+
+        handler.PasswordUserId = "user-1";
+        await reopened.SignInAsync("a@example.com", "password");
+        Assert.Equal(1, (await reopened.SyncTextAsync()).Uploaded);
+        using var body = JsonDocument.Parse(Assert.Single(handler.CommittedBodies));
+        var write = body.RootElement.GetProperty("writes")[0];
+        Assert.False(write.GetProperty("currentDocument").GetProperty("exists").GetBoolean());
+        Assert.Contains("/users/user-1/", write.GetProperty("update").GetProperty("name").GetString());
+    }
+
+    [Fact]
+    public async Task LegacyWindowsCursorsAreOwnershipEvidenceEvenAfterSignOut()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var note = CreateNote("Prior account note", "Prior account pending body");
+        await notes.UpsertAsync(note);
+        await using (var connection = await factory.OpenAsync())
+        await using (var evidence = connection.CreateCommand())
+        {
+            evidence.CommandText = """
+                INSERT INTO sync_metadata (key, value)
+                VALUES ('last_server_pull:user-1:notes', '2026-12-06T05:00:00.0000000+00:00');
+                """;
+            await evidence.ExecuteNonQueryAsync();
+        }
+        var handler = new RecordingFirebaseHandler { PasswordUserId = "user-b" };
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        var rejected = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+            () => service.SignInAsync("b@example.com", "password"));
+        Assert.Contains("属于原同步账号", rejected.Message);
+        Assert.Empty(handler.CommittedBodies);
+        Assert.Equal("Prior account pending body", (await notes.GetAsync(note.Id))?.BodyText);
+
+        handler.PasswordUserId = "user-1";
+        await service.SignInAsync("a@example.com", "password");
+        Assert.Equal(1, (await service.SyncTextAsync()).Uploaded);
+    }
+
+    [Fact]
+    public async Task APreviouslyUsedWindowsWorkspaceWithoutAccountEvidenceCannotBeClaimed()
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var note = CreateNote("Unidentified legacy note", "Pending local body");
+        await notes.UpsertAsync(note);
+        await using (var connection = await factory.OpenAsync())
+        await using (var evidence = connection.CreateCommand())
+        {
+            evidence.CommandText = """
+                INSERT INTO sync_metadata (key, value) VALUES ('device_id', 'old-device');
+                """;
+            await evidence.ExecuteNonQueryAsync();
+        }
+        var handler = new RecordingFirebaseHandler();
+        var service = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        var rejected = await Assert.ThrowsAnyAsync<InvalidOperationException>(
+            () => service.SignInAsync("test@example.com", "password"));
+        Assert.Contains("无法确认原账号", rejected.Message);
+        Assert.False(File.Exists(paths.FirebaseSessionPath));
+        Assert.Empty(handler.CommittedBodies);
+        Assert.Equal("Pending local body", (await notes.GetAsync(note.Id))?.BodyText);
+    }
+
+    [Theory]
+    [InlineData("offline")]
+    [InlineData("timeout")]
+    [InlineData("service-unavailable")]
+    public async Task RestorePreservesTheSavedLoginAndSyncsAfterRefreshRecovers(string transientError)
+    {
+        var (paths, factory, notes) = await CreateServicesAsync();
+        var handler = new RecordingFirebaseHandler { PasswordExpiry = "1" };
+        var first = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await first.SignInAsync("test@example.com", "password");
+        await notes.UpsertAsync(CreateNote("Edited offline", "Keep until reconnected"));
+        handler.RefreshReply = () => transientError switch
+        {
+            "offline" => throw new HttpRequestException("Network disconnected"),
+            "timeout" => throw new TaskCanceledException("The HTTP request timed out"),
+            _ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+        };
+        var reopened = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        Assert.Equal("user-1", (await reopened.RestoreSessionAsync())?.UserId);
+        Assert.True(File.Exists(paths.FirebaseSessionPath));
+
+        handler.RefreshReply = null;
+        Assert.Equal(1, (await reopened.SyncTextAsync()).Uploaded);
+        Assert.Equal(2, handler.RefreshRequests);
+        Assert.Equal(1, handler.PasswordSignIns);
+    }
+
+    [Fact]
+    public async Task FirebaseCredentialRejectionRequiresSignInAgain()
+    {
+        var (paths, factory, _) = await CreateServicesAsync();
+        var handler = new RecordingFirebaseHandler { PasswordExpiry = "1" };
+        var first = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        await first.SignInAsync("test@example.com", "password");
+        handler.RefreshReply = () => new HttpResponseMessage(HttpStatusCode.BadRequest)
+        {
+            Content = new StringContent("""{"error":{"message":"INVALID_REFRESH_TOKEN","status":"INVALID_ARGUMENT"}}"""),
+        };
+        var reopened = new FirebaseSyncService(paths, factory, new HttpClient(handler), new NullLogger());
+        Assert.Null(await reopened.RestoreSessionAsync());
+        Assert.Null(reopened.CurrentAccount);
+        Assert.False(File.Exists(paths.FirebaseSessionPath));
+        Assert.Empty(handler.CommittedBodies);
     }
 
     [Fact]
@@ -368,7 +645,7 @@ public sealed class FirebaseSyncTests : IDisposable
     };
 
     private static string BuildRemoteNote(string id, DateTimeOffset updatedAt, string title = "Remote title",
-        string[]? tags = null, bool deleted = false, bool purged = false)
+        string[]? tags = null, bool deleted = false, bool purged = false, string? serverRevision = null)
     {
         var fields = new Dictionary<string, object>
         {
@@ -388,21 +665,49 @@ public sealed class FirebaseSyncTests : IDisposable
             ["deviceId"] = new { stringValue = "remote-device" },
             ["tags"] = new { arrayValue = new { values = (tags ?? []).Select(name => new { stringValue = name }).ToArray() } },
         };
-        return JsonSerializer.Serialize(new[]
+        var document = new Dictionary<string, object>
         {
-            new
-            {
-                document = new
-                {
-                    name = $"projects/test-project/databases/(default)/documents/users/user-1/notes/{id}",
-                    fields,
-                },
-            },
-        });
+            ["name"] = $"projects/test-project/databases/(default)/documents/users/user-1/notes/{id}",
+            ["fields"] = fields,
+        };
+        if (serverRevision is not null)
+        {
+            document["updateTime"] = serverRevision;
+            fields["serverUpdatedAt"] = new { timestampValue = serverRevision };
+        }
+        return JsonSerializer.Serialize(new[] { new { document } });
     }
 
     private static byte[] OnePixelPng => Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlQ0T8AAAAASUVORK5CYII=");
+
+    private static string BuildAttachmentChange(string noteId) =>
+        BuildDocumentChange("attachments", "fixture-image", "2026-12-06T12:00:00.000001Z", new()
+        {
+            ["noteId"] = new { stringValue = noteId },
+            ["relativePath"] = new { stringValue = "audit-image.png" },
+            ["cloudPath"] = new { stringValue = "users/user-1/attachments/audit-image.png" },
+            ["mimeType"] = new { stringValue = "image/png" },
+            ["size"] = new { integerValue = OnePixelPng.Length.ToString() },
+            ["width"] = new { integerValue = "1" },
+            ["height"] = new { integerValue = "1" },
+            ["sha256"] = new { stringValue = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(OnePixelPng)) },
+        });
+
+    private static string BuildDocumentChange(string collection, string id, string revision, Dictionary<string, object> fields)
+    {
+        fields["createdAt"] = new { timestampValue = "2026-12-06T11:00:00Z" };
+        fields["updatedAt"] = new { timestampValue = "2026-12-06T11:00:00Z" };
+        fields["serverUpdatedAt"] = new { timestampValue = revision };
+        fields["deletedAt"] = new { nullValue = (object?)null };
+        return JsonSerializer.Serialize(new[]
+        {
+            new { document = new
+            {
+                name = $"projects/audit/databases/(default)/documents/users/user-1/{collection}/{id}", updateTime = revision, fields,
+            } },
+        });
+    }
 
     private sealed class RecordingFirebaseHandler : HttpMessageHandler
     {
@@ -412,7 +717,20 @@ public sealed class FirebaseSyncTests : IDisposable
         public List<string> StorageUploads { get; } = [];
         public List<string> StorageUploadHashes { get; } = [];
 
-        public string? RemoteNoteResponse { get; init; }
+        public string? RemoteNoteResponse { get; set; }
+        public string? RemoteAttachmentResponse { get; set; }
+        public string? RemoteNotebookResponse { get; set; }
+        public bool AttachmentAvailable { get; set; }
+        public int AttachmentDownloads { get; private set; }
+        public string? PointNoteResponse { get; set; }
+        public string PasswordUserId { get; set; } = "user-1";
+        public string PasswordExpiry { get; init; } = "3600";
+        public int PasswordSignIns { get; private set; }
+        public int RefreshRequests { get; private set; }
+        public Func<HttpResponseMessage>? RefreshReply { get; set; }
+        public List<string> PreconditionBodies { get; } = [];
+        public int RejectedPreconditions => PreconditionBodies.Count;
+        public int PointReads { get; private set; }
 
         public bool StorageShouldReturnNotFound { get; init; }
 
@@ -429,14 +747,22 @@ public sealed class FirebaseSyncTests : IDisposable
             var url = request.RequestUri!.AbsoluteUri;
             if (url.Contains("signInWithPassword", StringComparison.Ordinal))
             {
-                return JsonResponse("""
-                    {
-                      "localId":"user-1",
-                      "email":"test@example.com",
-                      "idToken":"test-id-token",
-                      "refreshToken":"test-refresh-token",
-                      "expiresIn":"3600"
-                    }
+                PasswordSignIns++;
+                return JsonResponse(JsonSerializer.Serialize(new
+                {
+                    localId = PasswordUserId,
+                    email = "test@example.com",
+                    idToken = "test-id-token",
+                    refreshToken = "test-refresh-token",
+                    expiresIn = PasswordExpiry,
+                }));
+            }
+
+            if (url.Contains("securetoken.googleapis.com", StringComparison.Ordinal))
+            {
+                RefreshRequests++;
+                return RefreshReply?.Invoke() ?? JsonResponse("""
+                    {"user_id":"user-1","id_token":"restored-test-id-token","refresh_token":"restored-test-refresh","expires_in":"3600"}
                     """);
             }
 
@@ -467,17 +793,25 @@ public sealed class FirebaseSyncTests : IDisposable
             if (url.Contains(":runQuery", StringComparison.Ordinal))
             {
                 var body = await request.Content!.ReadAsStringAsync(cancellationToken);
-                return body.Contains("\"collectionId\":\"notes\"", StringComparison.Ordinal) &&
-                    RemoteNoteResponse is not null
-                        ? JsonResponse(RemoteNoteResponse)
-                        : JsonResponse("[]");
+                using var query = JsonDocument.Parse(body);
+                var collection = query.RootElement.GetProperty("structuredQuery").GetProperty("from")[0].GetProperty("collectionId").GetString();
+                var documents = collection switch
+                {
+                    "notes" => RemoteNoteResponse,
+                    "attachments" => RemoteAttachmentResponse,
+                    "notebooks" => RemoteNotebookResponse,
+                    _ => null
+                };
+                return JsonResponse(documents ?? "[]");
             }
 
             if (url.Contains("/documents:commit", StringComparison.Ordinal) &&
                 request.Method == HttpMethod.Post)
             {
                 var body = await request.Content!.ReadAsStringAsync(cancellationToken);
-                if (RejectBatchCommits && JsonDocument.Parse(body).RootElement.GetProperty("writes").GetArrayLength() > 1)
+                using var commit = JsonDocument.Parse(body);
+                var writes = commit.RootElement.GetProperty("writes");
+                if (RejectBatchCommits && writes.GetArrayLength() > 1)
                 {
                     RejectedBatches++;
                     return new HttpResponseMessage(HttpStatusCode.BadRequest)
@@ -485,9 +819,47 @@ public sealed class FirebaseSyncTests : IDisposable
                         Content = new StringContent("{\"error\":{\"message\":\"batch rejected\"}}"),
                     };
                 }
+                if (PointNoteResponse is not null)
+                {
+                    using var lookup = JsonDocument.Parse(PointNoteResponse);
+                    var current = lookup.RootElement[0].GetProperty("document");
+                    foreach (var write in writes.EnumerateArray())
+                    {
+                        if (write.GetProperty("update").GetProperty("name").GetString() != current.GetProperty("name").GetString()) continue;
+                        var condition = write.GetProperty("currentDocument");
+                        if (condition.TryGetProperty("updateTime", out var revision) &&
+                            revision.GetString() == current.GetProperty("updateTime").GetString()) continue;
+                        PreconditionBodies.Add(body);
+                        return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                        {
+                            Content = new StringContent("""{"error":{"status":"FAILED_PRECONDITION","message":"stale revision"}}"""),
+                        };
+                    }
+                }
                 PatchedDocuments.Add(url);
                 CommittedBodies.Add(body);
-                return JsonResponse("{}");
+                return JsonResponse(JsonSerializer.Serialize(new
+                {
+                    writeResults = Enumerable.Range(0, writes.GetArrayLength())
+                        .Select(_ => new { updateTime = DateTimeOffset.UtcNow.ToString("O") }),
+                }));
+            }
+
+            if (PointNoteResponse is not null && url.Contains("/notes/", StringComparison.Ordinal) &&
+                request.Method == HttpMethod.Get)
+            {
+                PointReads++;
+                using var lookup = JsonDocument.Parse(PointNoteResponse);
+                return JsonResponse(lookup.RootElement[0].GetProperty("document").GetRawText());
+            }
+
+            if (url.Contains("firebasestorage.googleapis.com", StringComparison.Ordinal) &&
+                request.Method == HttpMethod.Get)
+            {
+                AttachmentDownloads++;
+                return AttachmentAvailable
+                    ? new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(OnePixelPng) }
+                    : new HttpResponseMessage(HttpStatusCode.NotFound);
             }
 
             if (url.Contains("firebasestorage.googleapis.com", StringComparison.Ordinal) &&

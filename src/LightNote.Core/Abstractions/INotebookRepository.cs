@@ -24,4 +24,6 @@ public interface INotebookRepository
         string notebookId,
         string? groupId,
         CancellationToken cancellationToken = default);
+
+    Task SetParentAsync(string notebookId, string? parentId, CancellationToken cancellationToken = default);
 }

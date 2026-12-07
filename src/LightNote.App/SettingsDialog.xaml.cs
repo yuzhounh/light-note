@@ -100,7 +100,7 @@ public partial class SettingsDialog : Window
 
         // 初始化侧边栏底部软件与版本
         var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.1.5";
-        AppVersionText.Text = $"LightNote v{version}";
+        AppVersionText.Text = $"Light Note v{version}";
 
         // 初始化存储路径
         BackupsPathText.Text = _paths.BackupsDirectory;
@@ -449,7 +449,7 @@ public partial class SettingsDialog : Window
         var latestBackup = GetLatestBackup();
         if (latestBackup is null)
         {
-            MessageDialog.Show(this, "尚未找到可验证的备份。", "LightNote",
+            MessageDialog.Show(this, "尚未找到可验证的备份。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
@@ -501,11 +501,11 @@ public partial class SettingsDialog : Window
 
             MessageDialog.Show(this,
                 $"脱敏诊断包已生成，不包含笔记正文、Firebase 配置或登录令牌：\n{outputPath}",
-                "LightNote", MessageBoxButton.OK, MessageBoxImage.Information);
+                "Light Note", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception exception)
         {
-            MessageDialog.Show(this, $"无法生成诊断包：{exception.Message}", "LightNote",
+            MessageDialog.Show(this, $"无法生成诊断包：{exception.Message}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -536,7 +536,7 @@ public partial class SettingsDialog : Window
     {
         var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "unknown";
         var builder = new StringBuilder()
-            .AppendLine("LightNote 脱敏诊断报告")
+            .AppendLine("Light Note 脱敏诊断报告")
             .AppendLine($"生成时间（UTC）：{DateTimeOffset.UtcNow:O}")
             .AppendLine($"应用版本：{version}")
             .AppendLine($"操作系统：{Environment.OSVersion}")
@@ -579,7 +579,7 @@ public partial class SettingsDialog : Window
         }
         catch (Exception exception)
         {
-            MessageDialog.Show(this, $"无法打开目录：{exception.Message}", "LightNote",
+            MessageDialog.Show(this, $"无法打开目录：{exception.Message}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }

@@ -49,7 +49,7 @@ public sealed class TrayIconService : IDisposable
 
         var openItem = new MenuItem
         {
-            Header = "打开 LightNote",
+            Header = "打开 Light Note",
             FontWeight = FontWeights.Normal,
         };
         openItem.Click += (_, _) => ShowMainWindow();
@@ -139,7 +139,7 @@ public sealed class TrayIconService : IDisposable
 
         _trayIcon = new Forms.NotifyIcon
         {
-            Text = "LightNote - 轻量笔记",
+            Text = "Light Note - 轻量笔记",
             Icon = _trayIconImage,
             Visible = true,
         };
@@ -159,15 +159,16 @@ public sealed class TrayIconService : IDisposable
             }
             else if (e.Button == Forms.MouseButtons.Right)
             {
-                System.Windows.Application.Current.Dispatcher.Invoke(() =>
+                var anchor = TrayPopupPosition.Capture();
+                System.Windows.Application.Current.Dispatcher.BeginInvoke(new Action(() =>
                 {
                     if (_trayContextMenu is null) return;
                     if (_autoStartMenuItem is not null)
                     {
                         _autoStartMenuItem.IsChecked = StartupRegistrationService.IsEnabled();
                     }
-                    _trayContextMenu.IsOpen = true;
-                });
+                    TrayPopupPosition.Show(_trayContextMenu, anchor);
+                }));
             }
         };
 

@@ -7,6 +7,7 @@ public sealed record NotebookGroup
     public required string Name { get; init; }
 
     public int SortOrder { get; init; }
+    public string? ParentId { get; init; }
 
     public required DateTimeOffset CreatedAt { get; init; }
 

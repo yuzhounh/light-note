@@ -20,11 +20,15 @@ import { applyNoteContent, clearDocument } from './noteDocument.js'
 import { createCodeBlockSelection } from './codeBlockSelection.js'
 import { imageLayout, imageSizingAttributes, initialImageSize, presetImageSize } from './imageSizing.js'
 import { createContextMenuBridge } from './contextMenu.js'
+import { NoteLink } from './links.js'
+import { FileAttachment, LayoutPreservation, preserveCellWidths } from './contentFeatures.js'
 import './style.css'
 
 const MAX_IMAGE_BYTES = 20 * 1024 * 1024
 const ALLOWED_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const SizedTable = createSizedTable(Table, TableMap)
+const PreservedCell = preserveCellWidths(TableCell)
+const PreservedHeader = preserveCellWidths(TableHeader)
 const TableSizing = createTableSizing({ Extension, Plugin, PluginKey, TextSelection, Decoration, DecorationSet, TableMap, closeHistory })
 
 function post(type, payload = {}) {
@@ -51,37 +55,13 @@ const Underline = Mark.create({
   },
 })
 
-const Link = Mark.create({
-  name: 'link',
-  priority: 1000,
-  keepOnSplit: false,
-  inclusive: false,
-  addAttributes() {
-    return {
-      href: {
-        default: null,
-      },
-      target: {
-        default: '_blank',
-      },
-      rel: {
-        default: 'noopener noreferrer',
-      },
-    }
-  },
-  parseHTML() {
-    return [{ tag: 'a[href]' }]
-  },
-  renderHTML({ HTMLAttributes }) {
-    return ['a', mergeAttributes({ target: '_blank', rel: 'noopener noreferrer' }, HTMLAttributes,
-      { title: '按住 Ctrl 并单击打开链接' }), 0]
-  },
-})
-
 const TextAppearance = Mark.create({
   name: 'textAppearance',
   addAttributes() {
     return {
+      ...Object.fromEntries(['color', 'lineHeight', 'letterSpacing', 'verticalAlign', 'textDecoration'].map(key => [key, {
+        default: null, parseHTML: element => element.style[key] || null,
+      }])),
       fontFamily: {
         default: null,
         parseHTML: element => element.style.fontFamily || null,
@@ -105,13 +85,14 @@ const TextAppearance = Mark.create({
         getAttrs: element => {
           if (element.hasAttribute('data-type')) return false
           const { fontFamily, fontSize, backgroundColor } = element.style
-          return fontFamily || fontSize || backgroundColor ? {} : false
+          return fontFamily || fontSize || backgroundColor || ['color', 'lineHeight', 'letterSpacing', 'verticalAlign', 'textDecoration'].some(key => element.style[key]) ? {} : false
         },
       },
     ]
   },
   renderHTML({ HTMLAttributes }) {
     const style = [
+      ...['color', 'lineHeight', 'letterSpacing', 'verticalAlign', 'textDecoration'].map(key => HTMLAttributes[key] ? `${key.replace(/[A-Z]/g, c => '-' + c.toLowerCase())}: ${HTMLAttributes[key]}` : ''),
       HTMLAttributes.fontFamily ? `font-family: ${HTMLAttributes.fontFamily}` : '',
       HTMLAttributes.fontSize ? `font-size: ${HTMLAttributes.fontSize}` : '',
       HTMLAttributes.backgroundColor ? `background-color: ${HTMLAttributes.backgroundColor}` : '',
@@ -635,14 +616,16 @@ function EditorApp() {
     const editor = editorRef.current
     const id = noteIdRef.current
     if (!editor || !id || !hasUnsentChanges()) return null
-    reportedRevisionRef.current = revisionRef.current
-    return {
+    const snapshot = {
       id,
       isDirty: true,
+      revision: revisionRef.current,
       json: editor.getJSON(),
       html: editor.getHTML(),
       text: editor.getText({ blockSeparator: '\n' }),
     }
+    reportedRevisionRef.current = snapshot.revision
+    return snapshot
   }
 
   const emitSnapshot = () => {
@@ -729,10 +712,11 @@ function EditorApp() {
       StarterKit.configure({ link: false, underline: false, codeBlock: { enableTabIndentation: true, tabSize: 4 } }),
       createCodeBlockSelection(Extension),
       MarkdownGate.configure({ isEnabled: () => markdownAutoFormatRef.current }),
-      SizedTable, TableRow, TableHeader, TableCell, TableSizing,
+      SizedTable, TableRow, PreservedHeader, PreservedCell, TableSizing,
       Underline,
       TextAppearance,
-      Link,
+      NoteLink,
+      FileAttachment, LayoutPreservation,
       LocalImage,
       InlineMath,
       BlockMath,
@@ -764,6 +748,12 @@ function EditorApp() {
         return true
       },
       handleClick(view, pos, event) {
+        const file = event.target?.closest?.('a[data-type="file-attachment"]')
+        if (file && event.button === 0) {
+          event.preventDefault()
+          post('file.open', { id: file.getAttribute('data-id'), noteId: noteIdRef.current })
+          return true
+        }
         const link = event.target?.closest?.('a')
         if (!link?.href || event.button !== 0) return false
         event.preventDefault()
@@ -772,8 +762,12 @@ function EditorApp() {
         return true
       },
     },
-    onUpdate: ({ editor: currentEditor }) => {
+    onUpdate: ({ editor: currentEditor, transaction }) => {
+      // Focus/selection may append a trailing paragraph; opening a note is still not an edit.
+      if (!transaction.docChanged || transaction.getMeta('lightnote.tableInitialization')) { emitState(currentEditor); return }
+      const firstUnsentEdit = !hasUnsentChanges()
       revisionRef.current += 1
+      if (firstUnsentEdit && noteIdRef.current) post('note.editPending', { revision: revisionRef.current })
       queueSnapshot()
       emitState(currentEditor)
     },
@@ -1036,6 +1030,8 @@ function EditorApp() {
           editor.commands.splitBlock()
           editor.commands.splitBlock()
         },
+        attachFile: () => post('file.pick'),
+        viewOriginal: () => post('original.view'),
         focus: () => {
           if (value === 'start' || value === 'end' || value === 'all') {
             editor.commands.focus(value)
@@ -1080,6 +1076,11 @@ function EditorApp() {
       if (message?.type === 'editor.settings') {
         markdownAutoFormatRef.current = message.payload?.markdownAutoFormat !== false
         recordPasteSourceRef.current = message.payload?.recordPasteSource === true
+        return
+      }
+      if (message?.type === 'file.created') {
+        if (message.payload?.noteId !== noteIdRef.current || !editor.isEditable) return
+        editor.chain().focus().insertContent({ type: 'fileAttachment', attrs: message.payload.file }).run()
         return
       }
       if (message?.type === 'clipboard.source') {
@@ -1148,6 +1149,7 @@ function EditorApp() {
       }
       setStatus(`已载入：${title}`)
       post('note.loaded', { id })
+      post('original.availability', { noteId: id })
       if (result === 'loaded') editor.commands.focus('start')
       emitState(editor)
     }
@@ -1194,7 +1196,7 @@ function EditorApp() {
       },
     }
     window.chrome?.webview?.addEventListener('message', onMessage)
-    post('editor.ready')
+    post('editor.ready', { pendingEdits: true })
     return () => {
       contextMenu.destroy()
       clearTimeout(changeTimerRef.current)

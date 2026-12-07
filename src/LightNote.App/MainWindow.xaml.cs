@@ -67,6 +67,9 @@ public partial class MainWindow : Window
         Interval = TimeSpan.FromMilliseconds(450),
     };
     private bool _editorReady;
+    private bool _editorReportsPendingEdits;
+    private long _pendingEditorRevision;
+    private long _capturedEditorRevision;
     private string? _pendingFocusNoteId;
     private bool _allowClose;
     private bool _isExiting;
@@ -110,7 +113,7 @@ public partial class MainWindow : Window
         _settingsService = settingsService;
         _themeService = themeService;
         _settings = settingsService.Load();
-        AccountSettingsVersionText.Text = $"LightNote {typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "unknown"}";
+        AccountSettingsVersionText.Text = $"Light Note {typeof(MainWindow).Assembly.GetName().Version?.ToString(3) ?? "unknown"}";
         _viewModel.ConfigureNavigation(
             _settings.ShowRecentNavigation,
             _settings.ShowTrashNavigation,
@@ -209,7 +212,7 @@ public partial class MainWindow : Window
         catch (WebView2RuntimeNotFoundException)
         {
             var choice = MessageDialog.Show(this,
-                "LightNote 需要 Microsoft Edge WebView2 Runtime 才能显示编辑器。是否打开微软官方下载页？",
+                "Light Note 需要 Microsoft Edge WebView2 Runtime 才能显示编辑器。是否打开微软官方下载页？",
                 "缺少 WebView2 Runtime",
                 MessageBoxButton.YesNo,
                 MessageBoxImage.Warning);
@@ -253,6 +256,9 @@ public partial class MainWindow : Window
         EditorWebView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
         EditorWebView.CoreWebView2.NavigationStarting += OnNavigationStarting;
         EditorContextMenu.Attach(EditorWebView, this, _paths, _logger, OpenUriInExternalBrowser);
+        NoteFileController.Attach(EditorWebView, this, _paths, _attachmentService, _logger,
+            () => _viewModel.SelectedNote?.Model.Id, () => _viewModel.IsEditorEnabled,
+            refreshLocalScope: _viewModel.RefreshLocalScopeAsync);
         EditorWebView.CoreWebView2.NavigationCompleted += (_, args) =>
         {
             if (args.IsSuccess)
@@ -286,6 +292,10 @@ public partial class MainWindow : Window
             {
                 case "editor.ready":
                     _editorReady = true;
+                    _pendingEditorRevision = 0;
+                    _capturedEditorRevision = 0;
+                    _editorReportsPendingEdits = message.RootElement.TryGetProperty("payload", out var editorCapabilities)
+                        && ReadBoolean(editorCapabilities, "pendingEdits");
                     _viewModel.EditorStatus = "编辑器已就绪";
                     _logger.Info("WebView2 editor bridge is ready.");
                     SendSelectedNote();
@@ -303,6 +313,13 @@ public partial class MainWindow : Window
                     {
                         _pendingFocusNoteId = null;
                         FocusEditor("start");
+                    }
+                    break;
+                case "note.editPending":
+                    if (message.RootElement.TryGetProperty("payload", out var pendingEdit) &&
+                        pendingEdit.TryGetProperty("revision", out var newRevision) && newRevision.TryGetInt64(out var revision))
+                    {
+                        _pendingEditorRevision = Math.Max(_pendingEditorRevision, revision);
                     }
                     break;
                 case "note.changed":
@@ -421,6 +438,10 @@ public partial class MainWindow : Window
             ? textElement.GetString() ?? string.Empty
             : string.Empty;
         _viewModel.ApplyEditorChange(idElement.GetString()!, bodyJson, bodyHtml, bodyText);
+        if (payload.TryGetProperty("revision", out var captured) && captured.TryGetInt64(out var revision))
+        {
+            _capturedEditorRevision = Math.Max(_capturedEditorRevision, revision);
+        }
     }
 
     private async Task HandleAttachmentCreateAsync(JsonElement message)
@@ -768,7 +789,7 @@ public partial class MainWindow : Window
             {
                 var choice = MessageDialog.Show(
                     "仍有内容未能保存。是否放弃未保存内容并退出？",
-                    "LightNote",
+                    "Light Note",
                     MessageBoxButton.YesNo,
                     MessageBoxImage.Warning,
                     MessageBoxResult.No);
@@ -797,8 +818,8 @@ public partial class MainWindow : Window
         {
             _logger.Error("Failed while saving before exit.", exception);
             MessageDialog.Show(
-                "退出前保存失败，LightNote 将保持打开。详情已写入日志。",
-                "LightNote",
+                "退出前保存失败，Light Note 将保持打开。详情已写入日志。",
+                "Light Note",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }
@@ -1106,7 +1127,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to save the color mode.", exception);
-            MessageDialog.Show(this, $"外观主题未能保存：{exception.Message}", "LightNote",
+            MessageDialog.Show(this, $"外观主题未能保存：{exception.Message}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -1238,7 +1259,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to update sidebar navigation.", exception);
-            MessageDialog.Show(this, "无法更新导航显示设置，请查看日志。", "LightNote",
+            MessageDialog.Show(this, "无法更新导航显示设置，请查看日志。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -1326,6 +1347,7 @@ public partial class MainWindow : Window
     private bool _isNoteDragging;
     private Point _notebookDragStartPoint;
     private bool _isNotebookDragging;
+    private ListBoxItem? _notebookRowClickCandidate;
     private ListBoxItem? _lastDropTargetItem;
 
     private ListBoxItem? _collapseSelectionItem;
@@ -1405,7 +1427,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to change note sort order.", exception);
-            MessageDialog.Show("无法更改排序方式，请查看日志。", "LightNote", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageDialog.Show("无法更改排序方式，请查看日志。", "Light Note", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -1517,6 +1539,7 @@ public partial class MainWindow : Window
 
     private void OnNotebookPreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
+        _notebookRowClickCandidate = null;
         if (sender is ListBoxItem { DataContext: NotebookListItem { Kind: NotebookKind.TagRoot } header })
         {
             _viewModel.ToggleSidebarExpansion(header);
@@ -1525,6 +1548,34 @@ public partial class MainWindow : Window
         }
         _notebookDragStartPoint = e.GetPosition(this);
         _isNotebookDragging = false;
+        if (sender is ListBoxItem { DataContext: NotebookListItem { CanExpand: true } } row
+            && e.ClickCount <= 1 && !HasSidebarButtonAncestor(e.OriginalSource as DependencyObject))
+            _notebookRowClickCandidate = row;
+    }
+
+    private static bool HasSidebarButtonAncestor(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is Button) return true;
+            source = source is Visual ? VisualTreeHelper.GetParent(source) : LogicalTreeHelper.GetParent(source);
+        }
+        return false;
+    }
+
+    private void OnNotebookMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        var candidate = _notebookRowClickCandidate;
+        _notebookRowClickCandidate = null;
+        var distance = e.GetPosition(this) - _notebookDragStartPoint;
+        if (ReferenceEquals(sender, candidate) && !_isNotebookDragging &&
+            Math.Abs(distance.X) <= SystemParameters.MinimumHorizontalDragDistance &&
+            Math.Abs(distance.Y) <= SystemParameters.MinimumVerticalDragDistance &&
+            candidate?.DataContext is NotebookListItem item)
+        {
+            _viewModel.ToggleSidebarExpansion(item);
+            e.Handled = true;
+        }
     }
 
     private void OnSidebarExpansionClick(object sender, RoutedEventArgs e)
@@ -1574,6 +1625,7 @@ public partial class MainWindow : Window
                 }
 
                 _isNotebookDragging = true;
+                _notebookRowClickCandidate = null;
                 try
                 {
                     var data = new DataObject();
@@ -1818,6 +1870,7 @@ public partial class MainWindow : Window
     private ContextMenu? CreateNotebookContextMenu(NotebookListItem item)
     {
         var menu = new ContextMenu();
+        AddHierarchyMenus(menu, item);
         if (item.Kind == NotebookKind.Group)
         {
             menu.Items.Add(CreateNotebookMenuItem("在此组新建笔记本…", item.Id, OnNewNotebookInGroupClick));
@@ -1840,7 +1893,7 @@ public partial class MainWindow : Window
                          candidate.Kind == NotebookKind.Group && candidate.Id != item.GroupId))
             {
                 move.Items.Add(CreateNotebookMenuItem(
-                    group.Name,
+                    SidebarPath(group),
                     new NotebookGroupAssignment(item.Id, group.Id),
                     OnAssignNotebookGroupClick));
             }
@@ -2001,7 +2054,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to create a notebook.", exception);
-            MessageDialog.Show(this, $"无法创建笔记本：{exception.Message}", "LightNote", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageDialog.Show(this, $"无法创建笔记本：{exception.Message}", "Light Note", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
         {
@@ -2024,7 +2077,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to create a notebook group.", exception);
-            MessageDialog.Show(this, "无法创建笔记本组；名称可能已经存在。", "LightNote",
+            MessageDialog.Show(this, "无法创建笔记本组；名称可能已经存在。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2052,7 +2105,7 @@ public partial class MainWindow : Window
             catch (Exception exception)
             {
                 _logger.Error("Failed to rename a notebook group.", exception);
-                MessageDialog.Show(this, "无法重命名笔记本组；名称可能已经存在。", "LightNote",
+                MessageDialog.Show(this, "无法重命名笔记本组；名称可能已经存在。", "Light Note",
                     MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
@@ -2068,7 +2121,7 @@ public partial class MainWindow : Window
         var group = _viewModel.Notebooks.FirstOrDefault(item => item.Kind == NotebookKind.Group && item.Id == groupId);
         if (group is null || MessageDialog.Show(this,
                 $"删除笔记本组“{group.Name}”？组内笔记本和笔记都会保留，笔记本将显示在组外。",
-                "LightNote", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                "Light Note", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -2183,7 +2236,7 @@ public partial class MainWindow : Window
         var notebook = _viewModel.Notebooks.FirstOrDefault(item => item.Kind == NotebookKind.User && item.Id == notebookId);
         if (notebook is null || MessageDialog.Show(this,
                 $"删除笔记本“{notebook.Name}”？其中的笔记会保留，并移到“未归类”；回收站里的笔记保持原有状态。",
-                "LightNote", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
+                "Light Note", MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) != MessageBoxResult.Yes)
         {
             return;
         }
@@ -2201,7 +2254,7 @@ public partial class MainWindow : Window
     private void ShowSidebarOperationError(string operation, Exception exception)
     {
         _logger.Error($"Failed sidebar operation: {operation}.", exception);
-        MessageDialog.Show(this, $"无法{operation}：{exception.Message}", "LightNote",
+        MessageDialog.Show(this, $"无法{operation}：{exception.Message}", "Light Note",
             MessageBoxButton.OK, MessageBoxImage.Error);
     }
 
@@ -2242,7 +2295,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to open a note window.", exception);
-            MessageDialog.Show(this, "无法在独立窗口打开笔记，请查看日志。", "LightNote",
+            MessageDialog.Show(this, "无法在独立窗口打开笔记，请查看日志。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2263,7 +2316,7 @@ public partial class MainWindow : Window
             : $"永久删除选中的 {ids.Count} 篇笔记？此操作无法撤销。";
         var choice = MessageDialog.Show(
             message,
-            "LightNote",
+            "Light Note",
             MessageBoxButton.YesNo,
             MessageBoxImage.Warning,
             MessageBoxResult.No);
@@ -2299,7 +2352,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to edit note tags.", exception);
-            MessageDialog.Show("无法保存标签，请查看日志。", "LightNote", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageDialog.Show("无法保存标签，请查看日志。", "Light Note", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -2329,7 +2382,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to move a note.", exception);
-            MessageDialog.Show("无法移动笔记，请查看日志。", "LightNote", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageDialog.Show("无法移动笔记，请查看日志。", "Light Note", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -2351,7 +2404,7 @@ public partial class MainWindow : Window
             var versions = await _viewModel.GetSelectedHistoryAsync();
             if (versions.Count == 0)
             {
-                MessageDialog.Show(this, "这篇笔记还没有历史版本。", "LightNote",
+                MessageDialog.Show(this, "这篇笔记还没有历史版本。", "Light Note",
                     MessageBoxButton.OK, MessageBoxImage.Information);
                 return;
             }
@@ -2365,7 +2418,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to restore note history.", exception);
-            MessageDialog.Show(this, "无法读取或恢复历史版本，请查看日志。", "LightNote",
+            MessageDialog.Show(this, "无法读取或恢复历史版本，请查看日志。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2382,13 +2435,13 @@ public partial class MainWindow : Window
             }
 
             var backupPath = await _backupService.CreateAsync();
-            MessageDialog.Show(owner, $"备份已创建：\n{backupPath}", "LightNote",
+            MessageDialog.Show(owner, $"备份已创建：\n{backupPath}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception exception)
         {
             _logger.Error("Failed to create a backup.", exception);
-            MessageDialog.Show(owner, "备份失败，请查看日志。", "LightNote",
+            MessageDialog.Show(owner, "备份失败，请查看日志。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2431,7 +2484,7 @@ public partial class MainWindow : Window
                 prefixRelativeDirectory = true;
                 if (sourcePaths.Count == 0)
                 {
-                    MessageDialog.Show(owner, "该文件夹中没有可导入的 ENEX、Google Keep JSON、CSV、Markdown、文本或 HTML 文件。", "LightNote",
+                    MessageDialog.Show(owner, "该文件夹中没有可导入的 ENEX、Google Keep JSON、CSV、Markdown、文本或 HTML 文件。", "Light Note",
                         MessageBoxButton.OK, MessageBoxImage.Information);
                     return;
                 }
@@ -2503,7 +2556,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to import notes.", exception);
-            MessageDialog.Show(owner, $"导入失败：{exception.Message}", "LightNote",
+            MessageDialog.Show(owner, $"导入失败：{exception.Message}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2532,8 +2585,8 @@ public partial class MainWindow : Window
         owner ??= this;
         var archiveDialog = new Microsoft.Win32.OpenFileDialog
         {
-            Title = "选择 LightNote 备份",
-            Filter = "LightNote 备份 (*.zip)|*.zip",
+            Title = "选择 Light Note 备份",
+            Filter = "Light Note 备份 (*.zip)|*.zip",
             CheckFileExists = true,
         };
         if (archiveDialog.ShowDialog(owner) != true)
@@ -2554,13 +2607,13 @@ public partial class MainWindow : Window
         try
         {
             await _backupService.RestoreAsync(archiveDialog.FileName, folderDialog.FolderName);
-            MessageDialog.Show(owner, $"备份已安全恢复到：\n{folderDialog.FolderName}", "LightNote",
+            MessageDialog.Show(owner, $"备份已安全恢复到：\n{folderDialog.FolderName}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception exception)
         {
             _logger.Error("Failed to restore a backup.", exception);
-            MessageDialog.Show(owner, $"恢复失败：{exception.Message}", "LightNote",
+            MessageDialog.Show(owner, $"恢复失败：{exception.Message}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2591,7 +2644,7 @@ public partial class MainWindow : Window
             var dialog = new Microsoft.Win32.SaveFileDialog
             {
                 Title = "导出笔记",
-                FileName = string.IsNullOrWhiteSpace(safeTitle) ? "LightNote 笔记" : safeTitle,
+                FileName = string.IsNullOrWhiteSpace(safeTitle) ? "Light Note 笔记" : safeTitle,
                 Filter = "网页 (*.html)|*.html|Markdown (*.md)|*.md|纯文本 (*.txt)|*.txt",
                 AddExtension = true,
                 OverwritePrompt = true,
@@ -2608,13 +2661,13 @@ public partial class MainWindow : Window
                 _ => LightNote.Core.Models.NoteExportFormat.Html,
             };
             await _exportService.ExportAsync(note, format, dialog.FileName);
-            MessageDialog.Show(owner, $"笔记已导出：\n{dialog.FileName}", "LightNote",
+            MessageDialog.Show(owner, $"笔记已导出：\n{dialog.FileName}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception exception)
         {
             _logger.Error("Failed to export a note.", exception);
-            MessageDialog.Show(owner, "导出失败，请查看日志。", "LightNote",
+            MessageDialog.Show(owner, "导出失败，请查看日志。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2636,7 +2689,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Failed to open the logs directory.", exception);
-            MessageDialog.Show(this, $"无法打开日志目录：\n{_paths.LogsDirectory}", "LightNote",
+            MessageDialog.Show(this, $"无法打开日志目录：\n{_paths.LogsDirectory}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2684,7 +2737,7 @@ public partial class MainWindow : Window
             catch (Exception exception)
             {
                 _logger.Error("Failed to save application settings.", exception);
-                MessageDialog.Show(this, $"设置未能保存：{exception.Message}", "LightNote",
+                MessageDialog.Show(this, $"设置未能保存：{exception.Message}", "Light Note",
                     MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
@@ -2825,7 +2878,7 @@ public partial class MainWindow : Window
             MessageDialog.Show(this,
                 $"Firebase 尚未配置。配置文件稍后应放在：\n{_syncService.ConfigurationPath}\n\n" +
                 "需要 projectId 与 apiKey（storageBucket 仅图片同步需要，可选）。",
-                "LightNote",
+                "Light Note",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
             return;
@@ -2862,7 +2915,7 @@ public partial class MainWindow : Window
                 {
                     _logger.Error("Google sign-in failed.", exception);
                     _viewModel.SyncStatus = "登录未完成";
-                    MessageDialog.Show(this, $"Google 登录失败：{exception.Message}", "LightNote",
+                    MessageDialog.Show(this, $"Google 登录失败：{exception.Message}", "Light Note",
                         MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
@@ -2901,7 +2954,7 @@ public partial class MainWindow : Window
         catch (Exception exception)
         {
             _logger.Error("Firebase sign-out failed.", exception);
-            MessageDialog.Show(this, $"退出登录失败：{exception.Message}", "LightNote",
+            MessageDialog.Show(this, $"退出登录失败：{exception.Message}", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
@@ -2949,7 +3002,8 @@ public partial class MainWindow : Window
             do
             {
                 _syncAgain = false;
-                await CaptureEditorSnapshotAsync();
+                if (!silent || !_editorReportsPendingEdits || _pendingEditorRevision > _capturedEditorRevision)
+                    await CaptureEditorSnapshotAsync();
                 if (!await _viewModel.FlushAllAsync())
                     throw new InvalidOperationException("仍有内容未能保存，已暂停同步。");
                 _textSyncStatus = "文字同步中…";
@@ -2966,15 +3020,18 @@ public partial class MainWindow : Window
                 _ = RunAttachmentSyncAsync();
             } while (_syncAgain && !_backgroundSyncCancellation.IsCancellationRequested);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (_backgroundSyncCancellation.IsCancellationRequested) { }
         catch (Exception exception)
         {
             _logger.Error("Firebase sync failed.", exception);
-            _textSyncStatus = "文字待同步 · 将自动重试";
-            UpdateBackgroundSyncStatus();
+            if (!UpdateExpiredSyncAccount())
+            {
+                _textSyncStatus = "文字待同步 · 将自动重试";
+                UpdateBackgroundSyncStatus();
+            }
             if (!silent)
             {
-                MessageDialog.Show(this, $"同步失败：{exception.Message}", "LightNote",
+                MessageDialog.Show(this, $"同步失败：{exception.Message}", "Light Note",
                     MessageBoxButton.OK, MessageBoxImage.Error);
             }
         }
@@ -3003,11 +3060,11 @@ public partial class MainWindow : Window
                 UpdateBackgroundSyncStatus();
             } while (_attachmentSyncAgain && !_backgroundSyncCancellation.IsCancellationRequested);
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (_backgroundSyncCancellation.IsCancellationRequested) { }
         catch (Exception exception)
         {
             _logger.Error("Background attachment sync failed.", exception);
-            if (_syncService.CurrentAccount?.UserId == accountId)
+            if (!UpdateExpiredSyncAccount() && _syncService.CurrentAccount?.UserId == accountId)
             {
                 _attachmentSyncStatus = "图片待重试";
                 UpdateBackgroundSyncStatus();
@@ -3018,6 +3075,17 @@ public partial class MainWindow : Window
 
     private void UpdateBackgroundSyncStatus() => _viewModel.SyncStatus =
         _attachmentSyncStatus is null ? _textSyncStatus : $"{_textSyncStatus} · {_attachmentSyncStatus}";
+
+    private bool UpdateExpiredSyncAccount()
+    {
+        if (_syncService.CurrentAccount is not null) return false;
+        _syncTimer.Stop();
+        _attachmentSyncStatus = null;
+        _textSyncStatus = "文字待同步";
+        _viewModel.SyncStatus = "登录同步";
+        UpdateAccountDisplay(null);
+        return true;
+    }
 
     private void OnNoteListScrollChanged(object sender, ScrollChangedEventArgs e)
     {

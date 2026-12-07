@@ -1,8 +1,8 @@
 import { getMarkRange } from '@tiptap/core'
 import { NodeSelection, Selection } from '@tiptap/pm/state'
-import { Fragment, Slice } from '@tiptap/pm/model'
 import { closeHistory } from '@tiptap/pm/history'
 import { imageLayout, presetImageSize } from './imageSizing.js'
+import { excludeAutoLink, normalizeLink, pastePlainText } from './links.js'
 
 // The document and selection are captured before WebView2 opens its native menu.
 // Commands are rejected if a note switch or remote edit has replaced that document.
@@ -29,7 +29,7 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
     const element = keyboard ? view.domAtPos(pos).node : target
     const anchor = (element.nodeType === 1 ? element : element.parentElement)?.closest('a[href]')
     const object = (element.nodeType === 1 ? element : element.parentElement)?.closest(
-      '.resizable-image-wrapper, [data-type="inline-math"], [data-type="block-math"], img',
+      '.resizable-image-wrapper, [data-type="inline-math"], [data-type="block-math"], a[data-type="file-attachment"], img',
     )
     let nodePos = null
     let node = null
@@ -40,7 +40,7 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
       const at = view.posAtDOM(object, 0)
       for (const candidate of [at, at - 1]) {
         const found = candidate >= 0 && doc.nodeAt(candidate)
-        if (found && ['image', 'inlineMath', 'blockMath'].includes(found.type.name)) {
+        if (found && ['image', 'inlineMath', 'blockMath', 'fileAttachment'].includes(found.type.name)) {
           nodePos = candidate
           node = found
           break
@@ -59,6 +59,11 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
       const range = getMarkRange(doc.resolve(at), editor.schema.marks.link)
       if (range) link = { ...range, href: anchor.getAttribute('href') }
     }
+    // Keyboard invocation may sit at a mark boundary with no anchor in domAtPos().
+    if (!link && keyboard) {
+      const range = getMarkRange(view.state.selection.$from, editor.schema.marks.link)
+      if (range) link = { ...range, href: doc.nodeAt(range.from)?.marks.find(mark => mark.type.name === 'link')?.attrs.href }
+    }
     const rect = keyboard ? view.coordsAtPos(view.state.selection.from) : null
     const image = node?.type.name === 'image' ? view.nodeDOM(nodePos)?.querySelector('img') : null
     snapshot = {
@@ -75,12 +80,17 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
     const editable = editor.isEditable
     const selected = !snapshot.selection.empty
     const image = node?.type.name === 'image'
+    const file = node?.type.name === 'fileAttachment'
     const math = ['inlineMath', 'blockMath'].includes(node?.type.name)
     const imageSrc = image ? node.attrs.src || `https://lightnote.attachments/${node.attrs.attachmentId}` : null
     const items = []
     if (link) {
       items.push(item('link.open', '用默认浏览器打开'), item('link.copy', '复制链接地址'),
-        item('link.edit', '编辑链接…', editable), item('link.remove', '取消链接', editable), separator())
+        item('link.edit', '编辑链接…', editable, 'Ctrl+K'), item('link.remove', '取消链接', editable), separator())
+    } else if (!image && !math && !file) {
+      const canLink = snapshot.selection.$from.parent.isTextblock && snapshot.selection.$from.parent.type.allowsMarkType(editor.schema.marks.link)
+        && !editor.isActive('code')
+      items.push(item('link.add', '添加链接…', editable && canLink, 'Ctrl+K'), separator())
     }
     if (image) {
       items.push(item('image.view', '查看大图'), item('image.copy', '复制图片'), item('image.save', '图片另存为…'),
@@ -91,12 +101,14 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
       items.push(item('math.edit', '编辑公式…', editable), item('math.copy', '复制 LaTeX'),
         separator(), item('object.delete', '删除公式', editable), separator())
     }
+    if (file) items.push(item('file.open', '打开附件副本'), item('file.save', '附件另存为…'),
+      separator(), item('object.delete', '移除附件', editable), separator())
     items.push(item('undo', '撤销', editable && editor.can().undo(), 'Ctrl+Z'),
       item('redo', '重做', editable && editor.can().redo(), 'Ctrl+Y'), separator(),
       item('cut', '剪切', editable && selected, 'Ctrl+X'), item('copy', '复制', selected, 'Ctrl+C'),
       item('paste', '粘贴', editable, 'Ctrl+V'), item('paste.plain', '粘贴为纯文本', editable, 'Ctrl+Shift+V'),
       separator(), item('selectAll', '全选', docHasContent(), 'Ctrl+A'))
-    if (selected && !image && !math) {
+    if (selected && !image && !math && !file) {
       items.push(group('文字格式', [
         item('bold', '加粗', editable, 'Ctrl+B', editor.isActive('bold')),
         item('italic', '斜体', editable, 'Ctrl+I', editor.isActive('italic')),
@@ -119,7 +131,9 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
       ])))
     }
     return { id: snapshot.id, x: snapshot.x, y: snapshot.y, viewportWidth: document.documentElement.clientWidth,
-      items, link: link?.href, imageSrc, latex: math ? node.attrs.latex || '' : null }
+      items, link: link?.href, selectedText: link ? view.state.doc.textBetween(link.from, link.to, '\n', ' ')
+        : snapshot.selection.empty ? '' : view.state.doc.textBetween(snapshot.selection.from, snapshot.selection.to, '\n', ' '),
+      imageSrc, fileId: file ? node.attrs.id : null, latex: math ? node.attrs.latex || '' : null }
   }
 
   function docHasContent() { return view.state.doc.content.size > 2 }
@@ -139,26 +153,45 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
       return true
     }
     if (command === 'object.delete' && nodePos != null) {
-      return editor.chain().focus().deleteRange({ from: nodePos, to: nodePos + node.nodeSize }).run()
+      return editor.chain().focus().command(({ tr }) => { closeHistory(tr); return true })
+        .deleteRange({ from: nodePos, to: nodePos + node.nodeSize }).run()
     }
     if (command.startsWith('image.size.') && node?.type.name === 'image') {
       return editor.chain().focus().updateAttributes('image', presetImageSize(snapshot.imageBaseWidth || node.attrs.baseWidth || 1080, command.slice(11))).run()
     }
-    if ((command === 'link.edit' || command === 'link.remove') && link) {
+    if (command === 'link.add') {
+      if (node || link || !value || typeof value !== 'object') return false
+      const href = normalizeLink(value.href)
+      if (!href || !selection.$from.parent.type.allowsMarkType(editor.schema.marks.link)) return false
       return editor.chain().focus().command(({ tr }) => {
+        closeHistory(tr)
+        if (selection.empty) {
+          const text = String(value.text || '').trim() || (/^mailto:/i.test(href) ? href.slice(7).split('?')[0] : href)
+          const marks = (tr.storedMarks || selection.$from.marks()).filter(mark => mark.type.name !== 'link')
+          tr.replaceSelectionWith(editor.schema.text(text, [...marks, editor.schema.marks.link.create({ href })]), false)
+        } else tr.addMark(selection.from, selection.to, editor.schema.marks.link.create({ href }))
+        tr.removeStoredMark(editor.schema.marks.link)
+        tr.setMeta('preventAutolink', true)
+        return true
+      }).run()
+    }
+    if ((command === 'link.edit' || command === 'link.remove') && link) {
+      const href = command === 'link.edit' ? normalizeLink(value) : null
+      if (command === 'link.edit' && !href) return false
+      return editor.chain().focus().command(({ tr }) => {
+        closeHistory(tr)
         const type = editor.schema.marks.link
         tr.removeMark(link.from, link.to, type)
-        if (command === 'link.edit') tr.addMark(link.from, link.to, type.create({ href: value }))
+        if (command === 'link.edit') tr.addMark(link.from, link.to, type.create({ href }))
+        else excludeAutoLink(tr, link.from, link.to)
+        tr.removeStoredMark(type)
+        tr.setMeta('preventAutolink', true)
         return true
       }).run()
     }
     if (command === 'paste.plain') {
       view.focus()
-      // Insert text nodes directly: paste rules would interpret Markdown even for a plain-text slice.
-      const paragraphs = value.replace(/\r\n?/g, '\n').split('\n').map(line =>
-        editor.schema.nodes.paragraph.create(null, line ? editor.schema.text(line) : null))
-      view.dispatch(closeHistory(view.state.tr).replaceSelection(new Slice(Fragment.fromArray(paragraphs), 1, 1)).scrollIntoView())
-      return true
+      return pastePlainText(view, value)
     }
     const commands = {
       undo: 'undo', redo: 'redo', bold: 'toggleBold', italic: 'toggleItalic', underline: 'toggleUnderline', strike: 'toggleStrike',
@@ -166,7 +199,8 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
       deleteRow: 'deleteRow', deleteColumn: 'deleteColumn', resetTableWidth: 'resetTableWidth',
       equalizeTableColumns: 'equalizeTableColumns', toggleHeaderRow: 'toggleHeaderRow', deleteTable: 'deleteTable',
     }
-    if (command === 'clearFormat') return editor.chain().focus().unsetAllMarks().clearNodes().run()
+    if (command === 'clearFormat') return editor.chain().focus().unsetAllMarks().clearNodes()
+      .command(({ tr }) => { excludeAutoLink(tr, selection.from, selection.to); return true }).run()
     return commands[command] ? editor.chain().focus()[commands[command]]().run() : false
   }
 
@@ -175,14 +209,26 @@ export function createContextMenuBridge(editor, { openImage, openMath }) {
     if (event.button !== 2 || !snapshot || snapshot.doc !== view.state.doc) capture(event)
     window.chrome?.webview?.postMessage({ type: 'editor.contextMenu', payload: read() })
   }
+  const onKeyDown = event => {
+    if (!(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'k'
+      || !editor.isEditable || !view.dom.contains(event.target)) return
+    event.preventDefault()
+    capture(event, true)
+    const context = read()
+    if (context?.items.some(item => item.enabled && (item.id === 'link.add' || item.id === 'link.edit'))) {
+      window.chrome?.webview?.postMessage({ type: 'editor.linkDialog', payload: context })
+    }
+  }
   document.addEventListener('mousedown', onMouseDown, true)
   document.addEventListener('contextmenu', onContextMenu, true)
+  document.addEventListener('keydown', onKeyDown, true)
   return {
     read, run,
     reset: () => { snapshot = null },
     destroy() {
       document.removeEventListener('mousedown', onMouseDown, true)
       document.removeEventListener('contextmenu', onContextMenu, true)
+      document.removeEventListener('keydown', onKeyDown, true)
       snapshot = null
     },
   }

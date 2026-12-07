@@ -680,3 +680,7 @@ body::-webkit-scrollbar-thumb:hover { background-color: var(--scrollbar-thumb-ho
 .table-width-panel span { opacity: 0.7; }
 .table-bar .table-bar-danger { color: #ef4444; }
 .table-bar .table-bar-danger:hover { background: rgba(239, 68, 68, 0.12); }
+.tiptap a.file-attachment { display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin: 10px 0;
+  border: 1px solid var(--border-color); border-radius: 7px; text-decoration: none; color: var(--text-color); cursor: pointer; }
+.file-attachment-name { overflow-wrap: anywhere; }
+.file-attachment-size { margin-left: auto; white-space: nowrap; color: var(--muted-text); font-size: 12px; }

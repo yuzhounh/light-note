@@ -95,7 +95,7 @@ public partial class FirebaseSignInDialog : Window
             _logger?.Error("Google Sign-In failed.", exception);
             MessageDialog.Show(this,
                 $"Google 登录失败：{exception.Message}",
-                "LightNote",
+                "Light Note",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }
@@ -111,7 +111,7 @@ public partial class FirebaseSignInDialog : Window
     {
         if (string.IsNullOrWhiteSpace(Email) || string.IsNullOrEmpty(Password))
         {
-            MessageDialog.Show(this, "请输入邮箱和密码。", "LightNote",
+            MessageDialog.Show(this, "请输入邮箱和密码。", "Light Note",
                 MessageBoxButton.OK, MessageBoxImage.Information);
             return;
         }
@@ -138,7 +138,7 @@ public partial class FirebaseSignInDialog : Window
             _logger?.Error("Email Sign-In failed.", exception);
             MessageDialog.Show(this,
                 $"登录失败：{exception.Message}",
-                "LightNote",
+                "Light Note",
                 MessageBoxButton.OK,
                 MessageBoxImage.Error);
         }

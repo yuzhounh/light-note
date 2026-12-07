@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using LightNote.Core.Abstractions;
+using LightNote.Infrastructure.Sync;
 using Microsoft.Data.Sqlite;
 
 namespace LightNote.Infrastructure.Storage;
@@ -11,7 +12,7 @@ public sealed class BackupService(
     AppDataPaths paths,
     SqliteConnectionFactory connectionFactory) : IBackupService
 {
-    private const int MaximumArchiveEntries = 10000;
+    private const int MaximumArchiveEntries = 100000;
     private const long MaximumExpandedBytes = 20L * 1024 * 1024 * 1024;
 
     public async Task<string> CreateAsync(CancellationToken cancellationToken = default)
@@ -60,8 +61,7 @@ public sealed class BackupService(
                                  useAsync: true))
                 using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Create, leaveOpen: true))
                 {
-                    await AddFileAsync(archive, databaseCopy, "lightnote.db", cancellationToken);
-                    files.Add(await DescribeFileAsync(databaseCopy, "lightnote.db", cancellationToken));
+                    files.Add(await AddFileAsync(archive, databaseCopy, "lightnote.db", cancellationToken));
 
                     if (Directory.Exists(paths.AttachmentsDirectory))
                     {
@@ -74,10 +74,13 @@ public sealed class BackupService(
                             var relativePath = Path.GetRelativePath(paths.AttachmentsDirectory, attachmentPath)
                                 .Replace(Path.DirectorySeparatorChar, '/');
                             var entryName = $"attachments/{relativePath}";
-                            await AddFileAsync(archive, attachmentPath, entryName, cancellationToken);
-                            files.Add(await DescribeFileAsync(attachmentPath, entryName, cancellationToken));
+                            files.Add(await AddFileAsync(archive, attachmentPath, entryName, cancellationToken));
                         }
                     }
+
+                    await using var snapshot = await OpenSnapshotAsync(databaseCopy, cancellationToken);
+                    var packaged = files.Select(file => file.Path).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    await ValidateAttachmentCoverageAsync(snapshot, packaged.Contains, cancellationToken);
 
                     var manifestEntry = archive.CreateEntry("manifest.json", CompressionLevel.Optimal);
                     await using var manifestStream = manifestEntry.Open();
@@ -187,7 +190,7 @@ public sealed class BackupService(
         }
     }
 
-    private static async Task AddFileAsync(
+    private static async Task<BackupManifestEntry> AddFileAsync(
         ZipArchive archive,
         string sourcePath,
         string entryName,
@@ -202,17 +205,18 @@ public sealed class BackupService(
             81920,
             useAsync: true);
         await using var destination = entry.Open();
-        await source.CopyToAsync(destination, cancellationToken);
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = new byte[81920];
+        long length = 0;
+        int count;
+        while ((count = await source.ReadAsync(buffer, cancellationToken)) != 0)
+        {
+            await destination.WriteAsync(buffer.AsMemory(0, count), cancellationToken);
+            hash.AppendData(buffer, 0, count);
+            length += count;
+        }
+        return new BackupManifestEntry(entryName, length, Convert.ToHexStringLower(hash.GetHashAndReset()));
     }
-
-    private static async Task<BackupManifestEntry> DescribeFileAsync(
-        string sourcePath,
-        string entryName,
-        CancellationToken cancellationToken) =>
-        new(
-            entryName,
-            new FileInfo(sourcePath).Length,
-            await ComputeSha256Async(sourcePath, cancellationToken));
 
     private static async Task<string> ComputeSha256Async(
         string path,
@@ -261,6 +265,8 @@ public sealed class BackupService(
             stream,
             cancellationToken: cancellationToken)
             ?? throw new InvalidDataException("备份 manifest 无效。");
+        if (string.Equals(manifest.Format, "lightnote-backup", StringComparison.Ordinal))
+            throw new InvalidDataException("这是网页或 Android 完整备份，请在对应版本恢复。");
         if (!string.Equals(manifest.Format, "LightNote Backup", StringComparison.Ordinal) ||
             manifest.Version is < 1 or > 2)
         {
@@ -312,19 +318,99 @@ public sealed class BackupService(
             }
         }
 
-        await using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false,
-        }.ToString());
-        await connection.OpenAsync(cancellationToken);
+        await using var connection = await OpenSnapshotAsync(databasePath, cancellationToken);
         await using var command = connection.CreateCommand();
         command.CommandText = "PRAGMA quick_check;";
         var result = (string?)await command.ExecuteScalarAsync(cancellationToken);
         if (!string.Equals(result, "ok", StringComparison.OrdinalIgnoreCase))
         {
             throw new InvalidDataException($"备份数据库完整性检查失败：{result ?? "无结果"}");
+        }
+        await ValidateAttachmentCoverageAsync(connection,
+            entry => File.Exists(ResolveArchiveDestination(stagingDirectory, entry)), cancellationToken);
+    }
+
+    private static async Task<SqliteConnection> OpenSnapshotAsync(string databasePath, CancellationToken cancellationToken)
+    {
+        var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = databasePath, Mode = SqliteOpenMode.ReadOnly, Pooling = false,
+        }.ToString());
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
+    private static async Task ValidateAttachmentCoverageAsync(SqliteConnection connection,
+        Func<string, bool> contains, CancellationToken cancellationToken)
+    {
+        await using var query = connection.CreateCommand();
+        var tables = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        query.CommandText = "SELECT name FROM sqlite_master WHERE type='table';";
+        await using (var reader = await query.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) tables.Add(reader.GetString(0));
+
+        var referenced = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (tables.Contains("attachments"))
+        {
+            query.CommandText = """
+                SELECT relative_path FROM attachments WHERE deleted_at IS NULL;
+                """;
+            await using var reader = await query.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) referenced.Add(reader.GetString(0).Replace('\\', '/'));
+        }
+        if (tables.Contains("sync_metadata"))
+        {
+            query.CommandText = """
+                SELECT json_extract(value, '$.fields.relativePath.stringValue')
+                FROM sync_metadata WHERE key GLOB $pending AND json_valid(value);
+                """;
+            query.Parameters.AddWithValue("$pending", FirebaseSyncService.AttachmentDownloadPrefix + "*");
+            await using var reader = await query.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                if (!reader.IsDBNull(0)) referenced.Add(reader.GetString(0).Replace('\\', '/'));
+        }
+
+        // Older archives have fewer tables. Include document and history references even
+        // when an attachment has already been soft-deleted in the attachment catalogue.
+        var bodies = new List<string>();
+        async Task<bool> HasColumnAsync(string table, string column)
+        {
+            query.CommandText = "SELECT COUNT(*) FROM pragma_table_info($table) WHERE name = $column;";
+            query.Parameters.Clear();
+            query.Parameters.AddWithValue("$table", table);
+            query.Parameters.AddWithValue("$column", column);
+            return Convert.ToInt64(await query.ExecuteScalarAsync(cancellationToken)) > 0;
+        }
+
+        var hasPurge = tables.Contains("notes") && await HasColumnAsync("notes", "purged_at");
+        if (tables.Contains("notes") && await HasColumnAsync("notes", "body_html"))
+            bodies.Add(hasPurge ? "SELECT body_html FROM notes WHERE purged_at IS NULL" : "SELECT body_html FROM notes");
+        if (tables.Contains("note_versions") && await HasColumnAsync("note_versions", "body_html"))
+            bodies.Add(hasPurge
+                ? "SELECT v.body_html FROM note_versions v JOIN notes n ON n.id=v.note_id WHERE n.purged_at IS NULL"
+                : "SELECT body_html FROM note_versions");
+        if (tables.Contains("preserved_documents")) bodies.Add("SELECT html FROM preserved_documents");
+        if (bodies.Count > 0)
+        {
+            query.Parameters.Clear();
+            query.CommandText = string.Join(" UNION ALL ", bodies);
+            await using var reader = await query.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                if (!reader.IsDBNull(0)) referenced.UnionWith(AttachmentService.ExtractReferencedPaths(reader.GetString(0)));
+        }
+
+        var missing = referenced.Where(path => !contains("attachments/" + path)).ToArray();
+        if (missing.Length > 0)
+        {
+            throw new InvalidDataException($"完整备份缺少 {missing.Length} 个附件：{string.Join("、", missing.Take(3))}。");
         }
     }
 

@@ -192,7 +192,7 @@ export function createSizedTable(Table, TableMap) {
       const widths = tableWidths(node, TableMap)
       const total = widths.reduce((sum, width) => sum + width, 0)
       return ['table', { ...HTMLAttributes, 'data-table-width': total, 'data-table-width-mode': tableWidthMode(node),
-        style: `width: ${total}px; min-width: ${total}px` },
+        style: [HTMLAttributes.style, `width: ${total}px; min-width: ${total}px`].filter(Boolean).join('; ') },
       ['colgroup', ...widths.map(width => ['col', { width, style: `width: ${width}px` }])], ['tbody', 0]]
     },
     addNodeView() {
@@ -202,7 +202,9 @@ export function createSizedTable(Table, TableMap) {
         const table = dom.appendChild(document.createElement('table'))
         const colgroup = table.appendChild(document.createElement('colgroup'))
         const contentDOM = table.appendChild(document.createElement('tbody'))
+        let currentNode = node
         const render = widths => {
+          if (currentNode.attrs.preservedStyle) table.setAttribute('style', currentNode.attrs.preservedStyle)
           const total = widths.reduce((sum, width) => sum + width, 0)
           table.style.width = `${total}px`
           table.style.minWidth = `${total}px`
@@ -220,6 +222,7 @@ export function createSizedTable(Table, TableMap) {
           update(next) {
             if (next.type !== node.type) return false
             api.node = next
+            currentNode = next
             render(tableWidths(next, TableMap))
             return true
           },
@@ -300,7 +303,8 @@ export function createTableSizing({ Extension, Plugin, PluginKey, TextSelection,
             if (missing || migrated || !node.attrs.tableWidthMode) writeTableWidths(tr, pos, widths, TableMap)
             return false
           })
-          if (tr.docChanged) view.dispatch(tr.setMeta('addToHistory', false))
+          if (tr.docChanged) view.dispatch(tr.setMeta('addToHistory', false)
+            .setMeta('lightnote.tableInitialization', true).setMeta('preventAutolink', true))
         })
       }
       const clear = view => {

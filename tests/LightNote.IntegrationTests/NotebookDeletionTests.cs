@@ -143,7 +143,11 @@ public sealed class NotebookDeletionTests : IDisposable
         var viewingId = vm.SelectedNotebook!.Id;
         await vm.RenameNotebookAsync(notebookId, "项目新名");
         Assert.Equal(viewingId, vm.SelectedNotebook!.Id);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => vm.RenameNotebookAsync(notebookId, "其他"));
+        await vm.RenameNotebookAsync(notebookId, "其他");
+        Assert.Equal(2, (await notebooks.ListAsync()).Count(item => item.Name == "其他"));
+        await vm.RenameNotebookAsync(notebookId, "项目新名");
+        await vm.CreateNotebookAsync("同层", groupId: groupId);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => vm.RenameNotebookAsync(notebookId, "同层"));
 
         await vm.CreateNoteInNotebookAsync(notebookId);
         var noteId = vm.SelectedNote!.Model.Id;

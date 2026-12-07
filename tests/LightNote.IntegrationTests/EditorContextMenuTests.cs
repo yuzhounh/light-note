@@ -32,6 +32,15 @@ public sealed class EditorContextMenuTests
         ContextMenu? opened = null;
         var external = new List<string>();
         var logger = new ProbeLogger();
+        var fileFactory = new SqliteConnectionFactory(paths);
+        await new SqliteDatabaseInitializer(fileFactory, logger).InitializeAsync();
+        await new SqliteNoteRepository(fileFactory).UpsertAsync(new LightNote.Core.Models.Note
+        {
+            Id = "native-menu-test", Title = "synthetic", BodyHtml = "<p></p>", BodyJson = "{}", BodyText = "",
+            CreatedAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow,
+        });
+        var fileService = new AttachmentService(paths, fileFactory);
+        var openedFiles = new List<string>();
         var requests = 0;
         owner.Show();
         try
@@ -42,6 +51,9 @@ public sealed class EditorContextMenuTests
             typeof(MainWindow).Assembly.GetType("LightNote.App.EditorContextMenu", throwOnError: true)!
                 .GetMethod("Attach", BindingFlags.Public | BindingFlags.Static)!
                 .Invoke(null, [web, owner, paths, logger, (Action<string>)(uri => external.Add(uri))]);
+            typeof(MainWindow).Assembly.GetType("LightNote.App.NoteFileController", throwOnError: true)!
+                .GetMethod("Attach", BindingFlags.Public | BindingFlags.Static)!
+                .Invoke(null, [web, owner, paths, fileService, logger, (Func<string?>)(() => "native-menu-test"), (Func<bool>)(() => true), (Action<string>)(path => openedFiles.Add(path))]);
             web.CoreWebView2.NewWindowRequested += (_, args) => { args.Handled = true; external.Add(args.Uri); };
             web.CoreWebView2.ContextMenuRequested += (_, _) => requests++;
             web.Source = new Uri("https://lightnote.editor/index.html");
@@ -56,6 +68,7 @@ public sealed class EditorContextMenuTests
             await Script("window.menuEditor = document.querySelector('.tiptap').editor; menuEditor.commands.setTextSelection({from:1,to:6})");
             var menu = await OpenAsync(".tiptap p");
             Assert.True(Find(menu, "复制").IsEnabled);
+            Assert.Equal("Ctrl+K", Find(menu, "添加链接…").InputGestureText);
             Assert.DoesNotContain(menu.Items.OfType<MenuItem>(), item => item.Header?.ToString()?.Contains("刷新") == true);
             Assert.Equal("5", await Script("menuEditor.state.selection.to-menuEditor.state.selection.from"));
             Choose(menu, "复制");
@@ -80,6 +93,52 @@ public sealed class EditorContextMenuTests
             await WaitAsync(() => Task.FromResult(external.Count == 1), "external link callback");
             Assert.Equal("https://example.com", external[0]);
 
+            // Exercise the actual WPF dialog through both native menus and Ctrl+K.
+            await Script("menuEditor.commands.setTextSelection({from:1,to:6})");
+            menu = await OpenAsync(".tiptap p");
+            var addDialog = HandleLinkDialog("www.example.org", "", "添加链接", "alpha");
+            Choose(menu, "添加链接…");
+            await addDialog;
+            await WaitAsync(async () => await Script("document.querySelector('.tiptap a').getAttribute('href')") == "\"https://www.example.org\"", "selected text link");
+            Assert.Equal("alpha", JsonSerializer.Deserialize<string>(await Script("document.querySelector('.tiptap a').textContent")));
+            await Script("menuEditor.commands.setTextSelection(2);menuEditor.commands.focus()");
+            var longUrl = "https://example.net/" + new string('a', 150);
+            var editDialog = HandleLinkDialog(longUrl, "", "编辑链接", "alpha");
+            await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", JsonSerializer.Serialize(
+                new { type = "rawKeyDown", key = "k", code = "KeyK", windowsVirtualKeyCode = 75, modifiers = 2 }));
+            await editDialog;
+            await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", JsonSerializer.Serialize(
+                new { type = "keyUp", key = "k", code = "KeyK", windowsVirtualKeyCode = 75, modifiers = 2 }));
+            await WaitAsync(async () => JsonSerializer.Deserialize<string>(await Script("document.querySelector('.tiptap a').getAttribute('href')")) == longUrl, "long URL edit");
+            await Script("menuEditor.commands.focus();menuEditor.commands.setTextSelection(menuEditor.state.doc.child(0).nodeSize-1)");
+            var emailDialog = HandleLinkDialog("jxbaby2026@gmail.com", "联系我", "添加链接", "");
+            await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", JsonSerializer.Serialize(
+                new { type = "rawKeyDown", key = "k", code = "KeyK", windowsVirtualKeyCode = 75, modifiers = 2 }));
+            await emailDialog;
+            await web.CoreWebView2.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", JsonSerializer.Serialize(
+                new { type = "keyUp", key = "k", code = "KeyK", windowsVirtualKeyCode = 75, modifiers = 2 }));
+            await WaitAsync(async () => await Script("Boolean(document.querySelector('.tiptap a[href=\"mailto:jxbaby2026@gmail.com\"]'))") == "true", "email insertion");
+
+            var file = await fileService.StoreFileAsync("native-menu-test", "原始报告.csv", "text/csv", new MemoryStream(System.Text.Encoding.UTF8.GetBytes("a,b\n1,2")));
+            web.CoreWebView2.PostWebMessageAsJson(JsonSerializer.Serialize(new { type = "file.created", payload = new
+            {
+                noteId = "native-menu-test", file = new { id = file.Id, src = file.Url, name = file.Name, mimeType = file.MimeType, size = file.Size },
+            } }));
+            await WaitAsync(async () => await Script("Boolean(document.querySelector('.file-attachment'))") == "true", "file card insertion");
+            menu = await OpenAsync(".file-attachment");
+            Assert.True(Find(menu, "附件另存为…").IsEnabled);
+            Choose(menu, "打开附件副本");
+            await WaitAsync(() => Task.FromResult(openedFiles.Count == 1), "owned file open callback");
+            Assert.Equal(file.Name, Path.GetFileName(openedFiles[0]));
+            Assert.NotEqual(fileService.ResolveFilePath(file.RelativePath), openedFiles[0]);
+            await File.WriteAllTextAsync(openedFiles[0], "edited outside LightNote");
+            Assert.Equal("a,b\n1,2", await File.ReadAllTextAsync(fileService.ResolveFilePath(file.RelativePath)));
+            menu = await OpenAsync(".file-attachment");
+            Choose(menu, "移除附件");
+            await WaitAsync(async () => await Script("Boolean(document.querySelector('.file-attachment'))") == "false", "file card removal");
+            await Script("menuEditor.commands.undo()");
+            Assert.Equal("true", await Script("Boolean(document.querySelector('.file-attachment'))"));
+
             menu = await OpenAsync(".tiptap img");
             Assert.True(Find(menu, "复制图片").IsEnabled);
             Assert.True(Find(menu, "图片另存为…").IsEnabled);
@@ -102,7 +161,7 @@ public sealed class EditorContextMenuTests
             Assert.Equal("全选", Find(opened!, "全选").Header);
             opened!.IsOpen = false;
             Assert.Empty(logger.Errors);
-            Console.WriteLine("Native editor menus: selection, copy, paste, plain text, external link, image copy/save availability, formula input and keyboard menu passed.");
+            Console.WriteLine("Native editor menus: file card/open/save availability/remove/undo, links, Ctrl+K, clipboard, images and formulas passed.");
         }
         finally
         {
@@ -114,6 +173,39 @@ public sealed class EditorContextMenuTests
         }
 
         Task<string> Script(string code) => web.CoreWebView2.ExecuteScriptAsync(code);
+
+        Task HandleLinkDialog(string address, string label, string title, string expectedText)
+        {
+            var done = new TaskCompletionSource();
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(30) };
+            var attempts = 0;
+            timer.Tick += (_, _) =>
+            {
+                if (System.Windows.Application.Current.Windows.OfType<LinkDialog>().FirstOrDefault() is not { } dialog)
+                {
+                    if (++attempts < 150) return;
+                    timer.Stop();
+                    done.SetException(new InvalidOperationException("Link dialog did not open."));
+                    return;
+                }
+                timer.Stop();
+                try
+                {
+                    Assert.Equal(title, dialog.Title);
+                    var addressBox = (TextBox)dialog.FindName("AddressBox");
+                    var labelBox = (TextBox)dialog.FindName("LabelBox");
+                    Assert.Equal(expectedText, labelBox.Text);
+                    Assert.Equal(expectedText.Length > 0 || title == "编辑链接", labelBox.IsReadOnly);
+                    addressBox.Text = address;
+                    if (!labelBox.IsReadOnly) labelBox.Text = label;
+                    ((Button)dialog.FindName("AcceptButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    done.SetResult();
+                }
+                catch (Exception exception) { dialog.Close(); done.SetException(exception); }
+            };
+            timer.Start();
+            return done.Task;
+        }
 
         async Task<ContextMenu> OpenAsync(string selector, bool rightEdge = false)
         {

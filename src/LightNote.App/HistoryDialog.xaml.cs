@@ -28,7 +28,7 @@ public partial class HistoryDialog : Window
             MessageDialog.Show(
                 this,
                 "请先选择一个历史版本。",
-                "LightNote",
+                "Light Note",
                 MessageBoxButton.OK,
                 MessageBoxImage.Information);
             return;
